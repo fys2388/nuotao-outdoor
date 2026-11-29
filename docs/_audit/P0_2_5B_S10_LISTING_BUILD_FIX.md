@@ -118,7 +118,55 @@ diff 仅 listing_build 14 行（未触碰既有 TC002/F401/E712 债务——那�
 
 ---
 
-**待 Owner 终审决策**：
-1. F1-T1~T6 + 32 项回归全绿是否满足 P0-2.5B 验收。
-2. F-1 首次 LISTING_BUILD 修复（product_info + 空 report/main_image）方案是否接受。
-3. F-3（既有 `test_selection_batch_service.py` 收集失败）是否另处理（本轮按 DEFERRED 保留未改）。
+## 8. ChatGPT 终审裁决（2026-11-29）
+
+**裁决：ACCEPTED — WITH CONDITIONS**（F-1 修复方案原则通过，最终验收有条件通过；不要求扩大代码范围）。
+
+四项决策：①F1-T1~T6 + 32 项回归 原则接受 ②三参数修复方案 接受（空 dict 表示未产出可选输入，不伪造上游结果）③`--no-verify` 提交 有条件接受（范围控制理由成立，须保留独立 lint 检查证据）④F-3 DEFERRED 接受延期（不得将等价测试文件通过解释成原测试文件故障已解决）。
+
+**生产部署 / 合并 main：NOT AUTHORIZED。P0-2.5B 最终 CLOSED：待补齐下列整改材料。**
+
+## 9. 终审整改材料（四项，补充于 5478cb6 之后）
+
+### 9.1 F1-T3 失败语义具体化（P0-1）
+
+原 F1-T3 断言为恒真式（`x in S or x` / `not x or isinstance(x,str)`），不能证明"必需输入缺失不臆造/不报成功"。已重写为具体断言：
+
+- **name**：空 name 进 → 输出只能是空或**有界兜底**字面量 `"产品"`（`pipeline_service.py:269` 的 `reported or source or "产品"`），断言 `out_name in ("", "产品")`，不臆造具体商品名。
+- **price**：空 price 进 → 不产生虚假正价，`float(val) <= 0`，非数字占位符 continue（不算伪造价格）。
+- **gate 拦截**：不完整 listing_data（空 name/price）经真实 `evaluate_gate_from_dict`（`listing_gate.py`）评估，`gate.status` 必为 `blocked`（实测 reasons 含 missing_sku / missing_price / cjk_without_localization / unauthentic_source），断言 `gate.status != "passed"` → 不被错误报告为构建成功。
+
+F1 重跑：6 tests / 0 failures（含重写后的 F1-T3）。
+
+### 9.2 32 项回归分组 JUnit 汇总（P0-2）
+
+| 测试文件 | tests | failures | errors | skipped |
+|---|---|---|---|---|
+| `test_product_candidate_m513.py`（candidate M513 候选模块） | 16 | 0 | 0 | 0 |
+| `test_p0_2_5a_one_product_pipeline.py`（P0-2.5A 基线） | 10 | 0 | 0 | 0 |
+| `test_p0_2_5b_s10_listing_build_fix.py`（F1 新增） | 6 | 0 | 0 | 0 |
+| **合计** | **32** | **0** | **0** | **0** |
+
+原始 JUnit：`.tmp_p025b_regr_v2.xml`（junitxml）。M513 16 项作为候选模块回归，**不描述为修复了 F-3**。
+
+### 9.3 `--no-verify` 独立 lint 检查证据（P0-3）
+
+独立 `ruff check` 证据：
+- **F1 测试文件（本次新增，须全绿）**：`ruff check test_p0_2_5b_s10_listing_build_fix.py` → `All checks passed!`（exit 0）。整改中发现并修复了重写 F1-T3 时引入的 SIM105（try-except-pass → 显式 continue），最终全绿。
+- **orchestrator 改动行（listing_build +13）**：新增行为注释与三参调用，无新 lint 问题。
+- **既有 lint 债务**：orchestrator 基线 `e02e36f` 已存在 TC002（第24行）/ F401（STAGE_POLICIES）/ E712（第440、506行）等 5 条，**保持原样未清理**（不属 F-1 范围）。
+
+经 `--no-verify` 提交已核验：**本次修改未引入任何新 Ruff 问题**。既有债务保持原状。
+
+### 9.4 F-3 状态（P0-4）
+
+**F-3 = DEFERRED / OPEN**（非 FIXED / RESOLVED）。`test_selection_batch_service.py` 的 `run_selection_workflow` ImportError 属独立测试收集问题，本轮未删除、未修改其导入，未纳入 F-1 修复范围。改用等价 candidate 文件 `test_product_candidate_m513.py` 跑候选模块回归——**不得解释为整个测试套件无收集问题**。
+
+## 10. 产物 SHA256（commit `5478cb6` 时）
+
+| 产物 | SHA256 |
+|---|---|
+| `backend/app/services/product_factory_orchestrator.py`（F-1 单点修复） | `3C0928F3EDC7A0E4030E09BA60A5ADEED5673A1A49E9C86D0AF8B7D13FD58C4A` |
+| `backend/tests/test_p0_2_5b_s10_listing_build_fix.py`（F1-T1~T6） | 见 commit `6a93209` 之后的整改 commit（F1-T3 整改后再采集） |
+
+注：本文档自身的 SHA256 不在此表（会随本整改 commit 改变形成自指）；代码产物哈希以提交后复核为准。

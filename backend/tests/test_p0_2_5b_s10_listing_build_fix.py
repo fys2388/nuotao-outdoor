@@ -146,10 +146,35 @@ async def test_f1_t3_missing_inputs_no_fabrication(db_session, _p025b_product_no
     real_fn = product_pipeline_service._generate_listing_data
     listing = real_fn({"name": "", "description": "", "price": "", "sku": None}, {}, {})
     assert isinstance(listing, dict)
-    # no fabrication: empty name in 鈫?empty/fallback name out (not a made-up value)
-    assert listing.get("name") in ("", "产品", None) or listing.get("name")  # real fn fallback
-    # no price calculated from an empty source price
-    assert not listing.get("regular_price") or isinstance(listing.get("regular_price"), str)
+    # P0-1 (Owner review): distinguish optional-input fallback from required-input
+    # fabrication. EMPTY source name must NOT yield a fabricated name; the bounded
+    # fallback is the literal placeholder (pipeline_service.py: reported or source
+    # or a generic noun). Assert name is empty or that bounded fallback only.
+    out_name = listing.get("name") or ""
+    assert out_name in ("", "产品"), (
+        f"name must be empty or bounded fallback, not fabricated: {out_name!r}"
+    )
+    # EMPTY source price must NOT become a fabricated positive price.
+    for price_key in ("regular_price", "price"):
+        val = listing.get(price_key)
+        if val in (None, ""):
+            continue
+        try:
+            numeric = float(val)
+        except (TypeError, ValueError):
+            continue  # non-numeric placeholder is not a fabricated price
+        assert numeric <= 0, (
+            f"{price_key} must not be a fabricated positive price, got {val!r}"
+        )
+    # The generator does not raise on missing required inputs; the DOWNSTREAM
+    # LISTING_GATE must block incomplete listing_data. Prove this incomplete
+    # listing is NOT wrongly reported as a gate-passing build success.
+    from app.services.listing_gate import evaluate_gate_from_dict
+
+    gate = evaluate_gate_from_dict(listing)
+    assert gate.get("status") != "passed", (
+        "incomplete listing_data (empty name/price) must NOT pass LISTING_GATE"
+    )
 
 
 @pytest.mark.asyncio
