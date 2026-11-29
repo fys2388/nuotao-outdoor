@@ -31,6 +31,14 @@ ignore = [
     "B008",  # do not perform function call in argument defaults
     "C901",  # too complex
     "RUF012",  # mutable class attributes require type annotation
+    # F-2: RUF001/RUF003 (歧义全角标点) 与项目中文全角风格冲突。
+    # 本项目中文注释/字符串大量使用全角标点（，：（）；）是既有既定风格，
+    # 整个代码库如此（listing_gate.py 62 处、product_pipeline_service.py 651 处
+    # 既存）。全角标点在中文语境是正确用法，改半角破坏中文可读性、偏离既有风格。
+    # 故忽略这两条纯风格规则（非缺陷），与 RUF012 同类处理。
+    "RUF001",  # ambiguous unicode in string (fullwidth punctuation - project style)
+    "RUF002",  # ambiguous unicode in docstring (fullwidth punctuation - project style)
+    "RUF003",  # ambiguous unicode in comment (fullwidth punctuation - project style)
     "PTH",  # use pathlib (project uses os.path extensively)
     "TC001",  # typing-only first-party import (false positives)
     "UP017",  # datetime.timezone.utc (keep for compatibility)

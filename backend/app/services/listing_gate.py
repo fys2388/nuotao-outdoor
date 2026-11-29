@@ -17,6 +17,7 @@ Responsibilities
 5. Build a WooCommerce payload from the *approved English copy* plus the full
    physical/inventory/attribute shape, so the storefront page is complete.
 """
+
 from __future__ import annotations
 
 import logging
@@ -187,29 +188,35 @@ def evaluate_gate(
 
     sku = str(getattr(product, "sku", "") or "").strip()
     if not sku:
-        reasons.append({
-            "code": "missing_sku",
-            "message": "缺少 SKU，无法建立 WooCommerce 渠道映射",
-        })
+        reasons.append(
+            {
+                "code": "missing_sku",
+                "message": "缺少 SKU，无法建立 WooCommerce 渠道映射",
+            }
+        )
 
     # D8-F(审计 C5): Product 行来源真实性硬门禁。products.data_source（0088 迁移）
     # 记录采集方式；非真实来源（兜底/占位/未知/空）禁止上架，与 dict 路径一致。
     _product_data_source = str(getattr(product, "data_source", "") or "").strip()
     _AUTHENTIC_SOURCES_ROW = {"scrapling", "1688_open_api", "manual"}
     if _product_data_source not in _AUTHENTIC_SOURCES_ROW:
-        reasons.append({
-            "code": "unauthentic_source",
-            "message": (
-                f"商品数据来源非真实或不可追溯（data_source={_product_data_source or '缺失'}），"
-                "兜底/占位/无来源数据禁止上架 WooCommerce"
-            ),
-        })
+        reasons.append(
+            {
+                "code": "unauthentic_source",
+                "message": (
+                    f"商品数据来源非真实或不可追溯（data_source={_product_data_source or '缺失'}），"
+                    "兜底/占位/无来源数据禁止上架 WooCommerce"
+                ),
+            }
+        )
 
     if not prices.get("regular_price"):
-        reasons.append({
-            "code": "missing_price",
-            "message": "缺少有效零售价（meta 中 regular_price/price/sale_price 均无正值）",
-        })
+        reasons.append(
+            {
+                "code": "missing_price",
+                "message": "缺少有效零售价（meta 中 regular_price/price/sale_price 均无正值）",
+            }
+        )
 
     # Purchase cost is a decision input rather than a publishing prerequisite - a
     # product can legitimately go live before landed cost is confirmed - so this
@@ -218,13 +225,13 @@ def evaluate_gate(
     # "数据是资产" gap this gate exists to catch.
     # An explicit None (caller looked, there is no row) is treated the same as a
     # zero row: both mean "we do not know the cost", which is the actionable state.
-    if purchase_cost is not _COST_UNSET and (
-        purchase_cost is None or _num(purchase_cost) is None
-    ):
-        reasons.append({
-            "code": "missing_cost",
-            "message": "缺少采购成本（purchase_cost 为空或为 0），上架后毛利无法核算",
-        })
+    if purchase_cost is not _COST_UNSET and (purchase_cost is None or _num(purchase_cost) is None):
+        reasons.append(
+            {
+                "code": "missing_cost",
+                "message": "缺少采购成本（purchase_cost 为空或为 0），上架后毛利无法核算",
+            }
+        )
 
     # PRICE-002 (hard): the price must cover landed cost and meet the configured
     # net-margin floor. Only evaluated when both a positive price and a positive
@@ -241,54 +248,67 @@ def evaluate_gate(
             cost_row=cost_row,
         )
         if verdict["verdict"] == "negative":
-            reasons.append({
-                "code": "negative_margin",
-                "message": verdict["message"],
-            })
+            reasons.append(
+                {
+                    "code": "negative_margin",
+                    "message": verdict["message"],
+                }
+            )
         elif verdict["verdict"] == "below_target":
             suggested = verdict.get("suggested_price")
             hint = f"，建议售价 ${suggested}" if suggested else ""
-            reasons.append({
-                "code": "below_margin_target",
-                "message": verdict["message"] + hint
-                + f"（落地成本口径：{verdict.get('landed_basis')}）",
-            })
+            reasons.append(
+                {
+                    "code": "below_margin_target",
+                    "message": verdict["message"] + hint + f"（落地成本口径：{verdict.get('landed_basis')}）",
+                }
+            )
 
     # Candidate lifecycle (M5.13): NULL means the row is already a downstream
     # commerce product, so it is not gated by the candidate state machine.
     candidate_status = getattr(product, "candidate_status", None)
     if candidate_status and str(candidate_status).strip() not in _CANDIDATE_STATUSES_PASSING:
-        reasons.append({
-            "code": "unapproved_candidate",
-            "message": f"候选状态为 {candidate_status}，需先完成候选评审至 approved",
-        })
+        reasons.append(
+            {
+                "code": "unapproved_candidate",
+                "message": f"候选状态为 {candidate_status}，需先完成候选评审至 approved",
+            }
+        )
 
     title = str(en_copy.get("title") or getattr(product, "name", "") or "")
     description = str(en_copy.get("description") or getattr(product, "description", "") or "")
     if has_cjk(title) or has_cjk(description):
         if not copy_is_approved(en_copy):
-            reasons.append({
-                "code": "cjk_without_localization",
-                "message": "商品仍为中文文案且无已批准的英文本地化，禁止推送中文商品",
-            })
+            reasons.append(
+                {
+                    "code": "cjk_without_localization",
+                    "message": "商品仍为中文文案且无已批准的英文本地化，禁止推送中文商品",
+                }
+            )
         else:
-            reasons.append({
-                "code": "cjk_in_approved_copy",
-                "message": "已批准英文文案中仍含中文字符，请人工确认",
-            })
+            reasons.append(
+                {
+                    "code": "cjk_in_approved_copy",
+                    "message": "已批准英文文案中仍含中文字符，请人工确认",
+                }
+            )
 
     copy_status = str(en_copy.get("status") or "缺失")
     if not copy_is_approved(en_copy):
-        reasons.append({
-            "code": "unapproved_copy",
-            "message": f"英文文案未批准，当前状态：{copy_status}",
-        })
+        reasons.append(
+            {
+                "code": "unapproved_copy",
+                "message": f"英文文案未批准，当前状态：{copy_status}",
+            }
+        )
     elif len(description.strip()) < _MIN_DESCRIPTION_CHARS:
-        reasons.append({
-            "code": "thin_copy",
-            "message": f"英文描述仅 {len(description.strip())} 字符（建议 ≥{_MIN_DESCRIPTION_CHARS}），"
-                       "WC 前台内容完整度不足",
-        })
+        reasons.append(
+            {
+                "code": "thin_copy",
+                "message": f"英文描述仅 {len(description.strip())} 字符（建议 ≥{_MIN_DESCRIPTION_CHARS}），"
+                "WC 前台内容完整度不足",
+            }
+        )
 
     if any(reason["code"] in HARD_BLOCK for reason in reasons):
         return {"status": "blocked", "reasons": reasons}
@@ -319,6 +339,17 @@ def evaluate_gate_from_dict(listing_data: dict[str, Any]) -> dict[str, Any]:
     ``evaluate_gate``. Approval status of English copy is intentionally NOT
     asserted here: the pipeline localizes the copy itself, and a dict has no
     approval signal to read, so requiring it would block legitimate output.
+
+    CJK handling intentionally differs from ``evaluate_gate`` (K2 design
+    review, CLOSED/ACCEPTED): the ORM path distinguishes
+    ``cjk_in_approved_copy`` (REVIEW) when the English copy is already
+    approved, because it has the copy-approval signal. This dict path has no
+    approval signal to read, so any CJK in name/description is uniformly
+    ``cjk_without_localization`` (HARD_BLOCK). This is a fail-closed design
+    choice, not a defect: the ungated pipeline path treats unreviewed CJK as
+    a hard block rather than silently downgrading it to a review. Missing
+    ``candidate_status`` is likewise NOT treated as approved - it simply does
+    not trigger the candidate check, never fabricating an approval signal.
     """
     data = listing_data or {}
     reasons: list[dict[str, str]] = []
@@ -334,29 +365,33 @@ def evaluate_gate_from_dict(listing_data: dict[str, Any]) -> dict[str, Any]:
     # 绕过了带来源追溯的正常路径。先探破坏面，若误杀 non-1688 合法调用则回退为
     # "仅明确非真实才拦"。
     if is_authentic is False or data_source not in _AUTHENTIC_SOURCES:
-        reasons.append({
-            "code": "unauthentic_source",
-            "message": (
-                f"商品数据来源非真实或不可追溯（data_source={data_source or '缺失'}），"
-                "兜底/占位/无来源数据禁止上架 WooCommerce；请恢复真实抓取或改用人工采集后重试"
-            ),
-        })
+        reasons.append(
+            {
+                "code": "unauthentic_source",
+                "message": (
+                    f"商品数据来源非真实或不可追溯（data_source={data_source or '缺失'}），"
+                    "兜底/占位/无来源数据禁止上架 WooCommerce；请恢复真实抓取或改用人工采集后重试"
+                ),
+            }
+        )
 
     sku = str(data.get("sku") or "").strip()
     if not sku:
-        reasons.append({
-            "code": "missing_sku",
-            "message": "缺少 SKU，无法建立 WooCommerce 渠道映射",
-        })
+        reasons.append(
+            {
+                "code": "missing_sku",
+                "message": "缺少 SKU，无法建立 WooCommerce 渠道映射",
+            }
+        )
 
-    price = _num(
-        data.get("regular_price", data.get("price", data.get("sale_price", "")))
-    )
+    price = _num(data.get("regular_price", data.get("price", data.get("sale_price", ""))))
     if price is None:
-        reasons.append({
-            "code": "missing_price",
-            "message": "缺少有效零售价（regular_price/price/sale_price 均无正值）",
-        })
+        reasons.append(
+            {
+                "code": "missing_price",
+                "message": "缺少有效零售价（regular_price/price/sale_price 均无正值）",
+            }
+        )
 
     # Only checked when the payload carries a cost field at all. Callers that do
     # not forward one have no cost signal, and asserting absence from silence
@@ -365,10 +400,12 @@ def evaluate_gate_from_dict(listing_data: dict[str, Any]) -> dict[str, Any]:
     if any(k in data for k in ("purchase_cost", "cost_price")):
         cost_value = data.get("purchase_cost", data.get("cost_price"))
         if _num(cost_value) is None:
-            reasons.append({
-                "code": "missing_cost",
-                "message": "缺少采购成本（purchase_cost 为空或为 0），上架后毛利无法核算",
-            })
+            reasons.append(
+                {
+                    "code": "missing_cost",
+                    "message": "缺少采购成本（purchase_cost 为空或为 0），上架后毛利无法核算",
+                }
+            )
 
     # PRICE-002 on the ungated path too: the pipeline builds this dict and pushes
     # straight to WooCommerce, so without the same margin check it would remain a
@@ -383,35 +420,40 @@ def evaluate_gate_from_dict(listing_data: dict[str, Any]) -> dict[str, Any]:
             purchase_currency=str(data.get("purchase_cost_currency") or "USD"),
         )
         if verdict["verdict"] == "negative":
-            reasons.append({
-                "code": "negative_margin",
-                "message": verdict["message"],
-            })
+            reasons.append(
+                {
+                    "code": "negative_margin",
+                    "message": verdict["message"],
+                }
+            )
         elif verdict["verdict"] == "below_target":
             suggested = verdict.get("suggested_price")
             hint = f"，建议售价 ${suggested}" if suggested else ""
-            reasons.append({
-                "code": "below_margin_target",
-                "message": verdict["message"] + hint
-                + f"（落地成本口径：{verdict.get('landed_basis')}）",
-            })
+            reasons.append(
+                {
+                    "code": "below_margin_target",
+                    "message": verdict["message"] + hint + f"（落地成本口径：{verdict.get('landed_basis')}）",
+                }
+            )
 
     title = str(data.get("name") or data.get("title") or "").strip()
-    description = str(
-        data.get("description") or data.get("long_description") or ""
-    ).strip()
+    description = str(data.get("description") or data.get("long_description") or "").strip()
     if has_cjk(title) or has_cjk(description):
-        reasons.append({
-            "code": "cjk_without_localization",
-            "message": "商品文案仍含中文字符，海外店铺禁止推送中文商品",
-        })
+        reasons.append(
+            {
+                "code": "cjk_without_localization",
+                "message": "商品文案仍含中文字符，海外店铺禁止推送中文商品",
+            }
+        )
 
     candidate_status = data.get("candidate_status")
     if candidate_status and str(candidate_status).strip() not in _CANDIDATE_STATUSES_PASSING:
-        reasons.append({
-            "code": "unapproved_candidate",
-            "message": f"候选状态为 {candidate_status}，需先完成候选评审",
-        })
+        reasons.append(
+            {
+                "code": "unapproved_candidate",
+                "message": f"候选状态为 {candidate_status}，需先完成候选评审",
+            }
+        )
 
     if any(reason["code"] in HARD_BLOCK for reason in reasons):
         return {"status": "blocked", "reasons": reasons}
@@ -557,9 +599,7 @@ def normalise_listing_images(raw: Any) -> list[dict[str, str]]:
         if isinstance(item, str):
             text = item.strip()
         elif isinstance(item, dict):
-            text = str(
-                item.get("src") or item.get("url") or item.get("image_url") or ""
-            ).strip()
+            text = str(item.get("src") or item.get("url") or item.get("image_url") or "").strip()
         else:
             continue
         if text and is_real_listing_image(text):
@@ -673,9 +713,7 @@ def build_wc_payload(product: Any, prices: dict, en_copy: dict) -> dict:
     meta = meta if isinstance(meta, dict) else {}
 
     title = str(en_copy.get("title") or getattr(product, "name", "") or "").strip()
-    description = str(
-        en_copy.get("description") or getattr(product, "description", "") or ""
-    ).strip()
+    description = str(en_copy.get("description") or getattr(product, "description", "") or "").strip()
     bullets = en_copy.get("bullet_points") or en_copy.get("bullets") or []
     keywords = en_copy.get("seo_keywords") or []
     if not isinstance(bullets, list):
@@ -745,9 +783,17 @@ def build_wc_payload(product: Any, prices: dict, en_copy: dict) -> dict:
     payload["manage_stock"] = bool(manage_stock)
     payload["stock_quantity"] = int(_num(meta.get("stock_quantity")) or 100)
     stock_status = str(meta.get("stock_status") or "instock").strip().lower()
-    payload["stock_status"] = stock_status if stock_status in {
-        "instock", "outofstock", "onbackorder", "pending",
-    } else "instock"
+    payload["stock_status"] = (
+        stock_status
+        if stock_status
+        in {
+            "instock",
+            "outofstock",
+            "onbackorder",
+            "pending",
+        }
+        else "instock"
+    )
 
     raw_attributes = getattr(product, "attributes", None)
     if isinstance(raw_attributes, dict):
@@ -765,12 +811,14 @@ def build_wc_payload(product: Any, prices: dict, en_copy: dict) -> dict:
             # attribute, costing the 5 attribute completeness points on all
             # products even when the source data existed.
             if 1 <= len(options) <= _MAX_ATTRIBUTE_OPTIONS:
-                attributes.append({
-                    "name": name,
-                    "options": options,
-                    "visible": True,
-                    "variation": False,
-                })
+                attributes.append(
+                    {
+                        "name": name,
+                        "options": options,
+                        "visible": True,
+                        "variation": False,
+                    }
+                )
         if attributes:
             payload["attributes"] = attributes[:_MAX_ATTRIBUTES]
 

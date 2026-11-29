@@ -25,7 +25,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.workflow import (
     STAGE_MAX_RETRIES,
-    STAGE_POLICIES,
     WORKFLOW_STAGES,
     WORKFLOW_TERMINAL_STATUSES,
     WorkflowException,
@@ -96,7 +95,9 @@ async def trigger_workflow(
     if existing is not None:
         logger.info(
             "Reusing existing workflow run: run_id=%s product_id=%s stage=%s",
-            existing.id, product_id, existing.current_stage,
+            existing.id,
+            product_id,
+            existing.current_stage,
         )
         return existing
 
@@ -128,7 +129,9 @@ async def trigger_workflow(
 
     logger.info(
         "Workflow started: run_id=%s product_id=%s type=%s",
-        run.id, product_id, workflow_type,
+        run.id,
+        product_id,
+        workflow_type,
     )
     return run
 
@@ -149,7 +152,8 @@ async def execute_workflow(
     if run.execution_status in WORKFLOW_TERMINAL_STATUSES:
         logger.info(
             "Workflow already terminal: run_id=%s status=%s",
-            run.id, run.execution_status,
+            run.id,
+            run.execution_status,
         )
         return run
 
@@ -220,7 +224,9 @@ async def execute_workflow(
             )
         logger.info(
             "Stage %s passed → %s (run_id=%s)",
-            run.current_stage, run.current_stage, run.id,
+            run.current_stage,
+            run.current_stage,
+            run.id,
         )
 
     elif result.outcome == STAGE_RESULT_WAIT:
@@ -247,7 +253,8 @@ async def execute_workflow(
         )
         logger.info(
             "Workflow waiting approval: run_id=%s stage=%s",
-            run.id, run.current_stage,
+            run.id,
+            run.current_stage,
         )
 
     elif result.outcome == STAGE_RESULT_RETRY:
@@ -304,7 +311,11 @@ async def execute_workflow(
             )
             logger.info(
                 "Stage %s retry %d/%d: run_id=%s error=%s",
-                run.current_stage, run.retry_count, max_retries, run.id, result.error_code,
+                run.current_stage,
+                run.retry_count,
+                max_retries,
+                run.id,
+                result.error_code,
             )
 
     elif result.outcome == STAGE_RESULT_FAIL:
@@ -326,7 +337,9 @@ async def execute_workflow(
         run.last_error = result.error_message
         logger.warning(
             "Stage %s FAILED: run_id=%s error=%s",
-            run.current_stage, run.id, result.error_code,
+            run.current_stage,
+            run.id,
+            result.error_code,
         )
 
     elif result.outcome == STAGE_RESULT_END:
@@ -354,7 +367,8 @@ async def execute_workflow(
         )
         logger.info(
             "Workflow ended: run_id=%s status=FAILED reason=%s",
-            run.id, result.error_message,
+            run.id,
+            result.error_message,
         )
 
     await session.flush()
@@ -375,9 +389,7 @@ async def resume_workflow(
     """
     run = await _load_run(session, run_id=run_id, workspace_id=workspace_id)
     if run.execution_status != "WAITING_APPROVAL":
-        raise WorkflowError(
-            f"Cannot resume run in status {run.execution_status}"
-        )
+        raise WorkflowError(f"Cannot resume run in status {run.execution_status}")
 
     trace_id = trace_id or run.trace_id or _generate_trace_id()
     run.trace_id = trace_id
@@ -434,9 +446,8 @@ async def get_workflow_status(
 
     # Attach event log tail
     events = await session.execute(
-        select("event_log").select_from(
-            _get_event_log_model()
-        )
+        select("event_log")
+        .select_from(_get_event_log_model())
         .where(
             _get_event_log_model().entity_type == "workflow_run",
             _get_event_log_model().entity_id == str(run.id),
@@ -490,9 +501,7 @@ async def get_exception_queue(
     offset: int = 0,
 ) -> list[dict[str, Any]]:
     """Get the exception queue."""
-    query = select(WorkflowException).where(
-        WorkflowException.workspace_id == workspace_id
-    )
+    query = select(WorkflowException).where(WorkflowException.workspace_id == workspace_id)
     if unresolved_only:
         query = query.where(WorkflowException.resolved == False)
     if stage:
@@ -538,23 +547,26 @@ async def _find_active_run(
     workflow_type: str,
 ) -> WorkflowRun | None:
     rows = (
-        await session.execute(
-            select(WorkflowRun).where(
-                WorkflowRun.workspace_id == workspace_id,
-                WorkflowRun.product_id == product_id,
-                WorkflowRun.workflow_type == workflow_type,
-                WorkflowRun.execution_status.notin_(WORKFLOW_TERMINAL_STATUSES),
+        (
+            await session.execute(
+                select(WorkflowRun)
+                .where(
+                    WorkflowRun.workspace_id == workspace_id,
+                    WorkflowRun.product_id == product_id,
+                    WorkflowRun.workflow_type == workflow_type,
+                    WorkflowRun.execution_status.notin_(WORKFLOW_TERMINAL_STATUSES),
+                )
+                .order_by(WorkflowRun.created_at.desc())
+                .limit(1)
             )
-            .order_by(WorkflowRun.created_at.desc())
-            .limit(1)
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     return rows[0] if rows else None
 
 
-async def _load_run(
-    session: AsyncSession, *, run_id: UUID, workspace_id: UUID
-) -> WorkflowRun:
+async def _load_run(session: AsyncSession, *, run_id: UUID, workspace_id: UUID) -> WorkflowRun:
     run = await session.get(WorkflowRun, run_id)
     if run is None or run.workspace_id != workspace_id:
         raise WorkflowError(f"Workflow run not found: {run_id}")
@@ -605,7 +617,7 @@ async def _emit_event(
             trace_id=trace_id,
             commit=False,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("Failed to emit event %s: %s", event_type, exc)
 
 
@@ -767,7 +779,7 @@ async def _stage_data_readiness(
                     dry_run=False,
                 )
                 await session.flush()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 return StageResult(
                     STAGE_RESULT_RETRY,
                     error_code="BACKFILL_FAILED",
@@ -867,9 +879,7 @@ async def _stage_ai_analysis(
     from app.services.evaluation_context import _latest_ai_assessment
     from app.services.llm_gateway import LLMError
 
-    existing = await _latest_ai_assessment(
-        session, workspace_id=workspace_id, product_id=product_id
-    )
+    existing = await _latest_ai_assessment(session, workspace_id=workspace_id, product_id=product_id)
     if isinstance(existing, dict) and existing:
         return StageResult(
             STAGE_RESULT_PASS,
@@ -915,7 +925,7 @@ async def _stage_ai_analysis(
             retryable=False,
             next_action="MANUAL_REVIEW",
         )
-    except Exception as exc:  # noqa: BLE001 - defensive
+    except Exception as exc:
         return StageResult(
             STAGE_RESULT_FAIL,
             error_code="AI_ANALYSIS_FAILED",
@@ -925,9 +935,7 @@ async def _stage_ai_analysis(
         )
 
     output = getattr(result, "output", None)
-    assessment = (output.model_dump() if output is not None else {}).get(
-        "nuotao_assessment"
-    ) or {}
+    assessment = (output.model_dump() if output is not None else {}).get("nuotao_assessment") or {}
     if not assessment:
         return StageResult(
             STAGE_RESULT_FAIL,
@@ -977,7 +985,7 @@ async def _stage_v3_evaluation(
             "v3_veto_pending": [str(v) for v in (veto.get("pending") or [])],
         }
         return StageResult(STAGE_RESULT_PASS, metadata=result_metadata)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return StageResult(
             STAGE_RESULT_FAIL,
             error_code="V3_EVALUATION_FAILED",
@@ -1182,7 +1190,8 @@ async def _stage_creative(
         # Check if brief already exists
         existing_brief = (
             await session.execute(
-                select(creative_service.CreativeBrief).where(
+                select(creative_service.CreativeBrief)
+                .where(
                     creative_service.CreativeBrief.product_id == product_id,
                     creative_service.CreativeBrief.workspace_id == workspace_id,
                 )
@@ -1217,7 +1226,7 @@ async def _stage_creative(
             STAGE_RESULT_PASS,
             metadata={"brief_id": str(brief_id), "generation_runs": len(runs)},
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         retry_count = run.retry_count
         if retry_count < 2:
             return StageResult(
@@ -1244,20 +1253,24 @@ async def _stage_creative_qc(
     trace_id: str,
 ) -> StageResult:
     """S8: Run quality check on creative assets."""
+
     from app.services import creative_service
-    from sqlalchemy import func
 
     # Find all assets for this product's brief
     assets = (
-        await session.execute(
-            select(creative_service.CreativeStudioAsset)
-            .where(
-                creative_service.CreativeStudioAsset.workspace_id == workspace_id,
+        (
+            await session.execute(
+                select(creative_service.CreativeStudioAsset)
+                .where(
+                    creative_service.CreativeStudioAsset.workspace_id == workspace_id,
+                )
+                .order_by(creative_service.CreativeStudioAsset.created_at.desc())
+                .limit(20)
             )
-            .order_by(creative_service.CreativeStudioAsset.created_at.desc())
-            .limit(20)
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
 
     if not assets:
         return StageResult(
@@ -1282,7 +1295,7 @@ async def _stage_creative_qc(
                 passed_count += 1
             else:
                 failed_count += 1
-        except Exception as exc:  # noqa: BLE001
+        except Exception:
             failed_count += 1
 
     if failed_count == 0:
@@ -1348,6 +1361,13 @@ async def _stage_listing_build(
         "sku": product.sku,
         "price": str(product.meta.get("regular_price", "")) if product.meta else "",
         "target_market": product.target_market or "US",
+        # F-2 (DEF-1): 透传 candidate_status 供 V3.0 闸门 unapproved_candidate 判定。
+        # 权威来源是 Product.candidate_status (candidate|approved|testing|winner|
+        # rejected, NULL=非候选/下游商品)。此前漏传该字段, 导致 S10 dict 路径
+        # unapproved_candidate 检查实际失效 (输入缺失, HARD_BLOCK 不触发)。
+        # fail-closed: 不在此处默认 approved; 缺失/NULL 交由 Gate 端按既有规则
+        # 处理 (不触发 candidate 检查), 绝不伪造审批状态。
+        "candidate_status": product.candidate_status,
     }
 
     # The pipeline service signature is (product_info, product_report,
@@ -1472,7 +1492,7 @@ async def _stage_wc_sync(
             error_message=error,
             retryable=False,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         retry_count = run.retry_count
         if retry_count < 3:
             return StageResult(
@@ -1516,6 +1536,7 @@ async def _stage_wc_verify(
     if not wc_id:
         # Try to resolve by SKU
         from app.services.wc_product_link_service import resolve_wc_product_id
+
         try:
             from app.services.woocommerce_sync_service import _get_wc_auth, _get_wc_headers
 
@@ -1528,7 +1549,7 @@ async def _stage_wc_verify(
                 meta["woocommerce_id"] = wc_id
                 product.meta = meta
                 await session.flush()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     if not wc_id:
