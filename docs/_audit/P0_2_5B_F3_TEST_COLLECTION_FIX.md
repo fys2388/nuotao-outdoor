@@ -142,3 +142,58 @@ E   ModuleNotFoundError: No module named 'alembic.versions'
 | `backend/tests/conftest.py` | 待 commit 后采集 |
 
 提交链 SHA256 待 commit 后采集。
+
+---
+
+## 7. R1 最终验收验证（ChatGPT ACCEPTED-WITH-CONDITIONS 补充指令）
+
+**裁决**: ChatGPT 对 F-3 首轮交付 = **ACCEPTED — WITH CONDITIONS**，批准 `AUTHORIZED — FINAL VERIFICATION`（最终验收证据补齐，非重新开发）。要求两项。
+
+### 7.1 任务一：干净环境可重复性验证（P0-1）— 已完成
+
+ChatGPT 关注：conftest 通过真实文件路径加载 Migration 0076，而用户 0076 迁移有未提交修改（M），故首轮测试结果"不可直接视为干净提交环境下的可复现证据"。
+
+**执行**（严格不改原工作区、不带入用户 0076 未提交修改）：
+- 从 `4f0a254` 创建独立 git worktree：`D:\AI\nuotao-clean-verify`（**仓库外 D 盘**，detached HEAD，`git status` = 0 项未提交改动 = 干净检出）。
+- 原工作区（E 盘）**未被触碰**，用户 0076 迁移仍为 ` M` 未暂存。
+- worktree 内创建**隔离 venv**（不碰 E 盘 venv），`pip install -e ".[dev]" pytest ruff`（装 pyproject 声明依赖 + 测试工具）。
+- 干净环境缺 `JWT_SECRET_KEY`（app.core.security 启动必需，从 .env 读取）；worktree 未带入 .env，故设**合成测试令牌**环境变量 `JWT_SECRET_KEY`（非复制用户敏感 .env 值）供测试启动。
+- **关键发现**: F-3 测试文件 `test_selection_batch_service.py` 是 **untracked 未提交文件**，worktree `4f0a254` 只检出已提交文件 → 干净树里无此测试。为完成 F-3 13 项复现，**仅复制该测试文件**进 worktree（**不带入用户 0076 迁移修改**）。
+
+**结果（干净 worktree 45 项，原始 JUnit XML 存档 `docs/_audit/F3_R1_CLEAN_WORKTREE_JUNIT.xml`）**：
+
+| 测试文件 | tests | failures |
+|---|---|---|
+| test_selection_batch_service.py（F-3） | 13 | 0 |
+| test_product_candidate_m513.py（M513） | 16 | 0 |
+| test_p0_2_5a_one_product_pipeline.py（P0-2.5A） | 10 | 0 |
+| test_p0_2_5b_s10_listing_build_fix.py（F-1） | 6 | 0 |
+| **合计** | **45** | **0** |
+
+**P0-1⑥ 实际加载的 Migration 0076 路径及 SHA256（证明用已提交版，非用户未提交修改）**：
+
+| 版本 | 路径 | SHA256 |
+|---|---|---|
+| 干净 worktree（已提交版，测试实际加载） | `D:\AI\nuotao-clean-verify\backend\alembic\versions\0076_first_batch_20_products.py` | `53CF5CACA250397B4448B9B15567120122863814D5CAB8C93846A596A3C3C07B` |
+| E 盘用户未提交修改版（**未被 worktree 使用**） | `E:\AI\nuotao-ai-os\backend\alembic\versions\0076_first_batch_20_products.py` | `5984411C0ADDD291972322EBE9D8194C8B078137FAC9F470A24FC26D957EC8C6` |
+
+两者 SHA256 **不同** → 干净 worktree 加载的是**已提交版** 0076，用户未提交修改**未影响**可复现验证结果。**结论：F-3 修复在干净提交环境下完全可复现，45 项全绿。**
+
+### 7.2 任务二：conftest 钩子健壮性代码审查（P0-2）— 已完成
+
+ChatGPT 要求确认三点。逐项：
+
+**① __spec__ / __package__ / 父子模块关系**：通过 `importlib.util.spec_from_file_location(_MIGRATION_ALIAS, _MIGRATION_PATH)` 加载，`module_from_spec` 正确设置 `__spec__`（含 origin 指向真实文件路径）与 `__name__=_0076_first_batch_20_products`。迁移文件是**独立数据模块**（PRODUCTS 常量，无相对导入/无子模块），故 `__package__` 为 None 属正常（Python 顶层模块无包），不影响 PRODUCTS 数据访问。父子关系：合成 `alembic.versions` package（`__path__=[]`）挂到真实 alembic（`_REAL_ALEMBIC.versions = _versions_pkg`），别名模块作为其属性 `_versions_pkg._0076_first_batch_20_products` 暴露，`from alembic.versions import _0076...` 经 `sys.modules` 解析。
+
+**② 是否覆盖第三方已注册的 alembic.versions**：`_versions_pkg = sys.modules.get("alembic.versions")` 先探测；**仅当 `None`（不存在）时才创建合成包**。若已安装 alembic 或其它库已注册 `alembic.versions`，则**复用现有对象**，不覆盖。已安装 alembic 实测**不含** `versions` 子模块（`import alembic.versions` → ModuleNotFoundError），故实际走创建分支，不冲突。别名键 `_0076_first_batch_20_products` 为本项目专用，不与第三方键冲突。
+
+**③ try/except 是否吞掉真实导入错误**：**检查点③成立，已修复**。原代码 `except Exception: pass` 会静默吞掉迁移文件真实导入错误（环境不完整时测试表现不明确）。已改为 `logger.warning(...)` 记录钩子 setup 失败及异常详情（commit `777e653`）——既保持收集不硬失败，又让环境问题**显式可见**而非伪装成正常初始化。这符合"测试基础设施可提供兼容性处理，但不能把环境初始化失败伪装成正常初始化"。改后 ruff `All checks passed!` + E 盘 45 项仍全绿（`45 passed`）。
+
+### 7.3 R1 提交链
+
+| commit | 内容 |
+|---|---|
+| `4f0a254` | F-3 首轮修复（conftest import 钩子 +41 行 + 审计文档） |
+| `777e653` | R1 健壮性修复③（`pass` → `logger.warning`，+10/-2 行） |
+
+分支 `p0-2-5b-f3-test-collection-fix`，基线 `7f826f2`，HEAD `777e653`。严格 NON-PRODUCTION，未合并 main、未部署、未连生产、未碰 F-1/F-2、未碰用户 0076 迁移（保持 ` M` 未暂存）。
