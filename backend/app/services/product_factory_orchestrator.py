@@ -1350,7 +1350,19 @@ async def _stage_listing_build(
         "target_market": product.target_market or "US",
     }
 
-    listing_data = _generate_listing_data(product_info)
+    # The pipeline service signature is (product_info, product_report,
+    # main_image_result). The factory only reliably holds product_info (built
+    # from the Product row above): product_report (upstream AI analysis) and
+    # main_image_result (upstream image workflow, an external boundary) are not
+    # produced by any factory stage. Pass empty dicts so the function's own
+    # _safe_get fallbacks apply — this reports "not produced by this pipeline"
+    # honestly rather than fabricating a report or image result. Core fields
+    # (name/sku/price/category/1688 images) still come from product_info.
+    listing_data = _generate_listing_data(
+        product_info,
+        {},  # product_report: not produced by factory stages
+        {},  # main_image_result: not produced by factory stages (external boundary)
+    )
 
     # Store in product meta
     product.meta = {

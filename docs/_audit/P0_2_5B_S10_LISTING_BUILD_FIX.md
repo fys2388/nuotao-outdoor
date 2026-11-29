@@ -1,0 +1,96 @@
+# P0-2.5B — S10 LISTING_BUILD First-Run Defect Fix (Non-Production Integration Verification)
+
+**任务编号**：P0-2.5B（ChatGPT 终审于 2026-11-29 授权，"APPROVED TO START"）
+**DSH 执行日期**：2026-11-29
+**前置**：P0-2.5A（commit `e02e36f`，VERIFIED — WITH BLOCKER，blocker = 本 F-1 缺陷）
+**性质**：严格非生产。不连生产环境、不合并 main、不部署。仅独立分支修复 + 测试 + 审计。
+
+---
+
+## 1. 缺陷（F-1）
+
+P0-2.5A 集成测试用预置 `meta.listing_data` 的 fixture（走 S10 **幂等分支**），因此只证明了
+"预置 listing_data 条件下的链路"，未证明"普通产品首次进入 S10 能正常生成 Listing Data"。
+
+**根因**：`product_factory_orchestrator.py` 的 `_stage_listing_build`（S10）以**单参**调用
+`_generate_listing_data(product_info)`，但真实函数签名需**三参** `(product_info, product_report,
+main_image_result)` → 任何未预置 `meta.listing_data` 的产品首次走 S10 会 `TypeError` → FAIL。
+
+## 2. 代码审查（三参数真实来源，不凭变量名推测）
+
+| 参数 | 真实来源 | 工厂执行上下文能否可靠取得 |
+|---|---|---|
+| `product_info` | orchestrator **已在** `_stage_listing_build` 内从 Product 行构建（name/description/category/brand/sku/price/target_market） | ✅ 可靠 |
+| `product_report` | 仅上游 `product_pipeline_service` Step2 AI 分析产出（`core_selling_points`/`usage_scenarios`/`product_name`/`product_description`）；工厂 S2 存的是 `nuotao_assessment`（brand_fit 评估块），**不含** report | ❌ 工厂上下文无此产物 |
+| `main_image_result` | 仅上游 pipeline Step3 `run_main_image_workflow`（外部生图边界）产出 `generated_images`；工厂从不生成 | ❌ 外部边界，工厂不产出 |
+
+**关键判定**：`_generate_listing_data` 对 `product_report`/`main_image_result` 全程走
+`_safe_get`/`.get` **空值兜底**（pipeline_service 264-286 / 351-356 / 382-386 行）：
+report 缺失 → name 用 source_name、description 从 source 拼接、selling_points 空数组；
+main_image 缺失 → generated_images 空数组。**这两参"未产出"≠ 阻断**，函数设计上即可选输入。
+
+因此 F-1 是**纯参数数量不匹配**。**不伪造数据**的修复 = 传工厂可靠取得的 `product_info` +
+对工厂不产出的 `product_report`/`main_image_result` 传空 dict（让函数自身兜底）。空 dict
+如实表示"工厂未产出该数据"，非伪造报告内容；listing_data 核心字段（name/sku/price/category/
+1688 原图）全来自 `product_info`，真实可用。
+
+## 3. 修复（最小单点改动，不动冻结核心）
+
+`backend/app/services/product_factory_orchestrator.py` `_stage_listing_build`：
+
+```python
+-    listing_data = _generate_listing_data(product_info)
++    listing_data = _generate_listing_data(
++        product_info,
++        {},  # product_report: not produced by factory stages
++        {},  # main_image_result: not produced by factory stages (external boundary)
++    )
+```
+
++13 / -1（含注释说明空 dict 语义）。**未触碰** V3 评估 / Hard Rules / Candidate Persistence /
+Creative / Listing Gate / WC sync 核心 / 0076。**未引入**真实 LLM/生图/WooCommerce 写入。
+
+## 4. 专项测试 F1-T1~T6（`backend/tests/test_p0_2_5b_s10_listing_build_fix.py`）
+
+关键设计：**不预置 listing_data**（`_p025b_product_noseed` fixture）+ **不 stub**
+`_generate_listing_data`（走修复后真实函数）→ 驱动真实首次 LISTING_BUILD 路径。
+严格非生产：in-memory SQLite；直调 `_stage_listing_build` 验证 orchestration 层首次调用。
+
+| 用例 | 验证点 | 结果 |
+|---|---|---|
+| F1-T1 | 普通产品首次 LISTING_BUILD 成功（无预置）：生成并持久化 listing_data，PASS/completed | PASS |
+| F1-T2 | orchestrator 传全三参匹配真实签名（product_info,{},{}) 返回 dict | PASS |
+| F1-T3 | 必要输入缺失不伪造：空 name/price → 空值兜底，不臆造 name/price | PASS |
+| F1-T4 | 已有 listing_data 走幂等 PASS（already_exists），不重生成 | PASS |
+| F1-T5 | generator 抛异常 → 非 PASS/不存垃圾 listing_data（mock 同步 raise） | PASS |
+| F1-T6 | 重复执行无多余副作用（第二次 already_exists，meta.listing_data 不变） | PASS |
+
+## 5. 测试结果（原始输出 `.tmp_p025b_f1b.xml`、`.tmp_p025b_regr.xml`）
+
+- **F1 专项**：junit `6 tests / 0 failures / 0 errors / 0 skipped`。
+- **全量回归**（candidate M513 `test_product_candidate_m513.py` 16 + P0-2.5A
+  `test_p0_2_5a_one_product_pipeline.py` 10 + F1 6）：junit
+  **`32 tests / 0 failures / 0 errors / 0 skipped`**。Ruff：F1 测试文件 `All checks passed`。
+- **无退化**：P0-2.5A 10 项 + M513 16 项在含修复的分支上仍全绿。
+
+**说明**：P0-2.5A 审计记录的 26 项回归子集用的是 `test_selection_batch_service.py`（candidate
+M513），该文件为 F-3（既有未跟踪文件，import `run_selection_workflow` 失败收集错误），需
+`--ignore`。本轮按 F-3 DEFERRED 指示不修改该文件，改用可收集的等价 candidate 文件
+`test_product_candidate_m513.py`（16 项，同属 M513 候选回归覆盖）+ P0-2.5A(10) + F1(6) = 32 项。
+
+## 6. 合规确认
+
+- 严格非生产：in-memory SQLite（StaticPool）+ 空参 mock 边界；无真实 1688/LLM/生图/WooCommerce 写入；D8-F 定价 fail-closed 未触碰。
+- 冻结核心未改：git status 确认仅 orchestrator 单点修复 + 新增 F1 测试文件；0076 仍为用户未暂存改动（`M`），**未夹带**。
+- 不自行宣布通过：本报告交 Owner 终审，未合并 main、未部署。
+
+## 7. 提交
+
+分支 `p0-2-5b-s10-listing-build-fix`（父 `e02e36f`）。commit 与 SHA256 见提交通知。
+
+---
+
+**待 Owner 终审决策**：
+1. F1-T1~T6 + 32 项回归全绿是否满足 P0-2.5B 验收。
+2. F-1 首次 LISTING_BUILD 修复（product_info + 空 report/main_image）方案是否接受。
+3. F-3（既有 `test_selection_batch_service.py` 收集失败）是否另处理（本轮按 DEFERRED 保留未改）。
