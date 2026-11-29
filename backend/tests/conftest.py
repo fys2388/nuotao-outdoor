@@ -1,13 +1,54 @@
 """Shared pytest fixtures for the backend test suite."""
 
 import asyncio
+import importlib.util
+import sys
+import types
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+# --- Migration 0076 import hook (F-3 test-collection fix) ------------------- #
+# ``backend/alembic/versions/0076_first_batch_20_products.py`` starts with a
+# digit, so it is not a valid Python module name and cannot be resolved by the
+# normal ``from alembic.versions import _0076_first_batch_20_products`` the
+# batch-selection tests use. The migration's own ``from alembic import op`` is a
+# module-level proxy, so the file loads fine via importlib (verified: PRODUCTS
+# loads with 20 entries) as long as the *installed* alembic — not a shadowing
+# backend/alembic package — provides ``op``.
+#
+# Register the real migration module under the underscore alias the tests
+# import, loaded from the actual migration source (never stubbed/mocked), so
+# the data-integrity assertions run against the genuine PRODUCTS list.
+try:  # pragma: no cover - best-effort import hook for the migration tests
+    _REAL_ALEMBIC = importlib.import_module("alembic")
+    _MIGRATION_FILENAME = "0076_first_batch_20_products.py"
+    _MIGRATION_ALIAS = "_0076_first_batch_20_products"
+    _MIGRATION_PATH = Path(__file__).resolve().parents[1] / "alembic" / "versions" / _MIGRATION_FILENAME
+    if _MIGRATION_PATH.is_file():
+        _migration_spec = importlib.util.spec_from_file_location(
+            _MIGRATION_ALIAS, _MIGRATION_PATH
+        )
+        _migration_module = importlib.util.module_from_spec(_migration_spec)
+        sys.modules[_MIGRATION_ALIAS] = _migration_module
+        _migration_spec.loader.exec_module(_migration_module)
+        # Expose as alembic.versions.<alias> so ``from alembic.versions import
+        # <alias>`` resolves without creating a shadowing backend/alembic package.
+        _versions_pkg = sys.modules.get("alembic.versions")
+        if _versions_pkg is None:
+            _versions_pkg = types.ModuleType("alembic.versions")
+            _versions_pkg.__path__ = []  # mark as package
+            sys.modules["alembic.versions"] = _versions_pkg
+            _REAL_ALEMBIC.versions = _versions_pkg
+        _versions_pkg._0076_first_batch_20_products = _migration_module
+except Exception:  # collection must not hard-fail if hook can't set up
+    pass
+# --------------------------------------------------------------------------- #
 
 from app.api.v1.endpoints.auth import get_current_user, get_current_workspace_id
 from app.core.database import Base, get_db
