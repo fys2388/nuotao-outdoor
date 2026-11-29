@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import logging
 import sys
 import types
 from datetime import UTC, datetime
@@ -12,6 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+logger = logging.getLogger(__name__)
 
 # --- Migration 0076 import hook (F-3 test-collection fix) ------------------- #
 # ``backend/alembic/versions/0076_first_batch_20_products.py`` starts with a
@@ -46,8 +49,13 @@ try:  # pragma: no cover - best-effort import hook for the migration tests
             sys.modules["alembic.versions"] = _versions_pkg
             _REAL_ALEMBIC.versions = _versions_pkg
         _versions_pkg._0076_first_batch_20_products = _migration_module
-except Exception:  # collection must not hard-fail if hook can't set up
-    pass
+except Exception as _hook_error:  # collection must not hard-fail if hook can't set up
+    logger.warning(
+        "Migration 0076 import hook could not register %s: %s — the "
+        "batch-selection migration data-integrity tests will fail collection.",
+        _MIGRATION_FILENAME,
+        _hook_error,
+    )
 # --------------------------------------------------------------------------- #
 
 from app.api.v1.endpoints.auth import get_current_user, get_current_workspace_id
