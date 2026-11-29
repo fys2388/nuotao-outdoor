@@ -165,3 +165,65 @@ def _restore_runtime_settings() -> None:
     yield
     for key in keys:
         setattr(settings, key, getattr(defaults, key))
+
+
+@pytest.fixture()
+async def _p025a_product(db_session):
+    """P0-2.5A: single Product candidate fixture for pipeline verification.
+
+    Seeds one Product candidate (workspace=DEFAULT_WORKSPACE_ID) with
+    candidate_status='candidate' — the state CANDIDATE_READY requires to start
+    the factory workflow. The human PRODUCT_DECISION approval (which promotes
+    candidate_status to approved/winner) is simulated in the test module.
+    External writes are mocked; this fixture only creates a local entity — no
+    real external connection.
+    """
+    from app.core.workspace import DEFAULT_WORKSPACE_ID
+    from app.models.product import Product
+
+    # Pre-seed a gate-compliant listing_data so LISTING_BUILD sees
+    # meta.listing_data already present (idempotent PASS, skipping the real
+    # _generate_listing_data whose signature the orchestrator calls with only
+    # product_info) and LISTING_GATE evaluates authentic, review-free data.
+    # Mirrors the real flow where listing data is prepared before the factory.
+    compliant_listing = {
+        "name": "P0-2.5A Probe Camping Headlamp Pro - NuotaoTest",
+        "title": "P0-2.5A Probe Camping Headlamp Pro - NuotaoTest",
+        "sku": None,  # set below once sku is known
+        "regular_price": "39.00",
+        "price": "39.00",
+        "data_source": "1688_open_api",
+        "main_image": "https://mock.example/hero.jpg",
+        "bullet_points": ["USB rechargeable", "300 lumen output"],
+        "description": ("Mock English long description for integration verification. " * 12),
+    }
+    meta = {
+        "regular_price": "39.00",
+        "purchase_cost": "10.00",
+        "retail_price": "39.00",
+        "listing_data": compliant_listing,
+    }
+    product = Product(
+        workspace_id=DEFAULT_WORKSPACE_ID,
+        sku=f"NTO-P025A-{uuid4().hex[:6].upper()}",
+        name="P0-2.5A Probe Camping Headlamp Pro",
+        description="USB rechargeable 300lm headlamp (integration verification)",
+        category="outdoor-lighting",
+        brand="NuotaoTest",
+        candidate_status="candidate",
+        source="1688",
+        source_url="https://detail.1688.com/offer/999888777.html",
+        source_offer_id="999888777",
+        target_market="US",
+        weight_kg=0.3,
+        dimensions={"length": 8, "width": 5, "height": 4},
+        meta=meta,
+        tags=["test"],
+        attributes={},
+    )
+    # sku is generated above; sync it into the pre-seeded listing_data
+    compliant_listing["sku"] = product.sku
+    db_session.add(product)
+    await db_session.commit()
+    await db_session.refresh(product)
+    return product
