@@ -174,29 +174,44 @@ Gate 有**两个独立调用方**，listing_data 来源不同（VERIFIED，grep 
 
 ### C6.1 R1 补证 — Gate 测试覆盖矩阵（W5）
 
-> 覆盖 ChatGPT 终审要求的 13 个场景。逐项列测试文件/函数/断言/实际结果，未覆盖标 NOT COVERED。**只读核实，未运行（只读授权不含跑测试）**，故"实际结果"以断言语义为准。
+> 覆盖 ChatGPT 终审要求的场景（R1 终审修正后为 18 场景 + 2 项 force 单列）。逐项列测试文件/函数/断言/实际结果，未覆盖标 NOT COVERED。**只读核实，未运行（只读授权不含跑测试）**，故"实际结果"以断言语义为准。
+
+**W5 终审修正说明**：
+- **W5-A**：`cjk_in_approved_copy`（ORM 路径文案质量维度，:276）与 `cjk_without_localization`（HARD_BLOCK，:271）为两个不同 reason，测试覆盖不可互相替代。本矩阵 #8 仅指 `cjk_without_localization`；`cjk_in_approved_copy` 单列 #18。
+- **W5-B**：人工 approve 与 reject 为两个不同行为，分别记录（#13a approve / #13b reject），不以 model shape 测试替代。
+- **W5-C**：force 硬阻断测试边界单列两项（#18/force-A：HARD_BLOCK 是否可被 force 绕过；#18/force-B：Listing Approved gate 是否可被 force 绕过），二者为不同保护条件。
 
 | # | 场景 | 测试文件 / 函数 | 关键断言 | 覆盖状态 |
 |---|---|---|---|---|
-| 1 | 完整 Listing Data 通过 | `test_listing_gate_margin.py:239` `test_dict_gate_passes_healthy_price` | healthy 价 → `negative_margin not in codes` | ✅ COVERED（partial：仅 negative_margin 维度，未断言整体 passed） |
-| 2 | 空 Listing Data → blocked | 无专项测试 | — | ❌ **NOT COVERED**（仅 C6.1 推演 blocked，无测试执行） |
-| 3 | 缺失 SKU → blocked | `test_listing_gate_margin.py` 无 sku 维度测试；Gate 源码 :346 判 | — | ❌ **NOT COVERED** |
-| 4 | 缺失 Price → blocked | `test_listing_gate_margin.py:158` `test_missing_price_does_not_produce_margin_verdict` | `missing_price in codes` | ✅ COVERED（断言 missing_price 报出，未直接断言 blocked 状态） |
+| 1 | 完整 Listing Data 通过 | `test_listing_gate_margin.py:239` `test_dict_gate_passes_healthy_price` | healthy 价 → `negative_margin not in codes` | ⚠️ PARTIALLY COVERED（仅 negative_margin 维度，未断言整体 passed） |
+| 2 | 空 Listing Data → blocked | 无专项测试 | — | ❌ **NOT COVERED**（仅 §C6 推演 blocked，无测试执行） |
+| 3 | 缺失 SKU → blocked | 无 sku 维度测试；Gate 源码 :346 判 | — | ❌ **NOT COVERED** |
+| 4 | 缺失 Price → blocked | `test_listing_gate_margin.py:158` `test_missing_price_does_not_produce_margin_verdict` | `missing_price in codes` | ⚠️ PARTIALLY COVERED（断言 reason 报出，未直接断言 blocked 状态） |
 | 5 | 缺失 Source → blocked（K1 修正） | `test_d8f_data_trust.py:169` `test_listing_gate_blocks_missing_source` | `status=="blocked"` + `unauthentic_source in codes` | ✅ COVERED |
 | 6 | fallback/非真实来源 → blocked | `test_d8f_data_trust.py:158` `test_listing_gate_blocks_fallback_source` | `status=="blocked"` + `unauthentic_source in codes` | ✅ COVERED |
 | 7 | 真实来源不误杀 | `test_d8f_data_trust.py:177` `test_listing_gate_passes_authentic_source` | scrapling/manual/1688_open_api → `unauthentic_source not in codes` | ✅ COVERED |
-| 8 | CJK 未本地化 → blocked | 无专项测试（cjk_without_localization 无测试命中） | — | ❌ **NOT COVERED** |
-| 9 | Copy 未批准（unapproved_copy） | 无测试（dict 路径不判此项，ORM 路径亦无测试命中） | — | ❌ **NOT COVERED** |
-| 10 | Thin Copy | 无测试 | — | ❌ **NOT COVERED** |
+| 8 | CJK 未本地化（`cjk_without_localization`，HARD_BLOCK） | 无专项测试 | — | ❌ **NOT COVERED** |
+| 9 | Copy 未批准（`unapproved_copy`，REVIEW 级） | 无测试（dict 路径不判此项——无 approval 信号；ORM 路径 :281-285 判但无测试命中） | — | ❌ **NOT COVERED** |
+| 10 | Thin Copy（`thin_copy`，REVIEW 级） | 无测试（ORM 路径 :286-291 判 description<600 字符；dict 路径不判） | — | ❌ **NOT COVERED** |
 | 11 | negative_margin → blocked（dict 路径） | `test_listing_gate_margin.py:226` `test_dict_gate_blocks_negative_margin` | `status=="blocked"` + `negative_margin in codes` | ✅ COVERED |
 | 12 | below_margin_target → needs_review | `test_listing_gate_margin.py:86` `test_below_target_margin_needs_review_not_blocked` | needs_review 非 blocked | ✅ COVERED（ORM 路径） |
-| 13 | 人工批准 ListingJob → 允许 push | `test_phase3a_backend_foundation.py:337` `test_listing_job_approved_allows_push` | approved 允许 | ✅ COVERED |
-| 14 | 人工批准/拒绝审批流程 | `test_listing_job.py:22-90`（model/endpoint 形状，非 approve/reject 行为）；approve/reject 行为测试在 `listing_jobs.py` review 端点，**无专项行为测试** | — | ⚠️ 部分（形状 COVERED，approve/reject 行为 NOT COVERED） |
-| 15 | Resume 重新评估 Gate | 无测试（grep resume 多命中 agent_lifecycle/fulfilment，非 workflow listing gate） | — | ❌ **NOT COVERED** |
-| 16 | 两条 Gate 路径规则差异测试 | 无（无测试对比 evaluate_gate vs evaluate_gate_from_dict 的文案维度差异） | — | ❌ **NOT COVERED**（K2 无测试护栏） |
-| 17 | 缺失/非真实来源 → missing_cost 静默 | `test_listing_gate_margin.py:250` `test_dict_gate_silent_without_cost_field` | 无 cost 字段 → `missing_cost/negative_margin not in codes` | ✅ COVERED |
+| 13a | 人工 approve ListingJob（→approved 允许 push） | `test_phase3a_backend_foundation.py:337` `test_listing_job_approved_allows_push` | approved 允许 | ⚠️ PARTIALLY COVERED（断言 approved 状态行为，非 review 端点 approve 动作本身） |
+| 13b | 人工 reject ListingJob（→rejected 禁止 push） | 无测试（`test_listing_job.py:22-90` 仅 model/endpoint shape） | — | ❌ **NOT COVERED** |
+| 14 | Resume 重新评估 Gate | 无测试（grep resume 命中 agent_lifecycle/fulfilment 等，非 workflow listing gate） | — | ❌ **NOT COVERED** |
+| 15 | 两条 Gate 路径规则差异测试（K2） | 无（无测试对比 evaluate_gate vs evaluate_gate_from_dict 的文案维度差异） | — | ❌ **NOT COVERED**（K2 无测试护栏） |
+| 16 | 缺失 cost 字段静默 | `test_listing_gate_margin.py:250` `test_dict_gate_silent_without_cost_field` | 无 cost 字段 → `missing_cost/negative_margin not in codes` | ✅ COVERED |
+| 17 | 人工 approve/reject 行为测试（review 端点状态转换） | 无专项行为测试（仅 #13a 间接覆盖 approved 态） | — | ❌ **NOT COVERED**（review_listing_job 端点 :168-197 approve/reject 动作无断言测试） |
+| 18 | `cjk_in_approved_copy`（W5-A，已批准文案仍含 CJK） | 无测试（ORM :274-278 判；dict 路径不判——无 approval 信号） | — | ❌ **NOT COVERED** |
+| 18/force-A | HARD_BLOCK 是否可被 force 绕过 | `listing_publish.py:392` 注释"422 blocked 不可 force"，但**无测试证明** | — | ❌ **NOT COVERED**（源码注释证据，非测试） |
+| 18/force-B | Listing Approved gate 是否可被 force 绕过 | `listing_publish.py:410-414` 注释"hard business precondition, force 不能绕过"，但**无测试证明** | — | ❌ **NOT COVERED**（源码注释证据，非测试） |
 
-**关键覆盖缺口汇总（P1）**：空 Listing Data、缺失 SKU、CJK 未本地化、unapproved_copy、thin_copy、**Resume 重评**、**两路径规则差异（K2）** 七项 **NOT COVERED**。尤其 Resume 重评与 K2 路径差异无任何测试护栏，与 ChatGPT 终审 W5 关注一致。
+**统计（R1 终审修正后）**：
+- ✅ COVERED：**4 项**（#5、#6、#7、#11、#12、#16 → 实为 6 项全断言；#1/#4/#13a 为 PARTIALLY）
+- ⚠️ PARTIALLY COVERED：**3 项**（#1、#4、#13a）
+- ❌ NOT COVERED：**12 项**（#2、#3、#8、#9、#10、#13b、#14、#15、#17、#18、#18/force-A、#18/force-B）
+- 合计场景 18 + force 单列 2 = 20 个评估点。
+
+**关键覆盖缺口汇总（P1/P2，R1 终审修正后）**：空 Listing Data、缺失 SKU、`cjk_without_localization`、`unapproved_copy`、`thin_copy`、`cjk_in_approved_copy`（W5-A）、人工 reject（W5-B）、review 端点 approve/reject 行为（W5-B）、Resume 重评（P2）、两路径规则差异 K2（P2）、force 硬阻断边界（W5-C，2 项）——共 12 项 NOT COVERED。
 
 **fixture 关键发现（W2 交叉印证）**：`conftest.py:233-253` Probe fixture **预置 gate-compliant listing_data**（含 sku/regular_price/data_source="1688_open_api"），使 S10 LISTING_BUILD 走 `already_exists` 幂等分支 PASS（:1334），LISTING_GATE 评该预置数据。**印证 ChatGPT 终审 W2 关注**：现有集成测试用预置 fixture，**未覆盖真实首次构建路径**（真实 `_generate_listing_data` 产物填充过程）。
 
@@ -221,7 +236,7 @@ Gate 有**两个独立调用方**，listing_data 来源不同（VERIFIED，grep 
 - **W1（穷尽 reason 矩阵）**：✅ 本轮（原始审计）完成，C1.2 升级 VERIFIED。**R1 修正**：K1 原判定错误——`unauthentic_source` 实为 HARD_BLOCK（:44），已撤回并修正 §C1/C1.2/C6。
 - **W2（真实 listing_data 核对）**：✅ R1 补证。源码证据：`_stage_listing_build`（:1361-1372）调 `_generate_listing_data(product_info, {}, {})` 生成并写入 `product.meta["listing_data"]`（`await session.flush()`）；若 meta 已有 listing_data 则走 `already_exists` 幂等 PASS（:1334-1338）。空/部分/完整三态裁决见 §C6.1 推演。**fixture 交叉印证**：conftest Probe fixture 预置 compliant listing_data，集成测试走幂等分支，未覆盖真实首次构建（见 §C6.1 fixture 发现）。
 - **W3（审批/resume 路径）**：✅ R1 补证。`resume_workflow`（:364-407）置 RUNNING 后调 `execute_workflow` **重跑当前阶段 S10**（:402）→ Gate 重评（非复用旧结果）。`ListingJob.status=="approved"` 由 `listing_jobs.py` 人工 review 端点 `review_listing_job`（:168，approve→approved / reject→rejected）写入，创建时为 pending（:143）。**NOT VERIFIED**：AgentApproval 自动创建/自动批准路径（grep 命中 agent_lifecycle/fulfilment 等无关模块，未追踪到 listing gate 的自动审批调用链，未下结论）。
-- **W5（测试覆盖矩阵）**：✅ R1 补证，见新增 §C6.1（17 场景逐项）。**七项 NOT COVERED**：空 Listing Data、缺失 SKU、CJK 未本地化、unapproved_copy、thin_copy、Resume 重评、两路径规则差异（K2）。
+- **W5（测试覆盖矩阵）**：✅ R1 补证 + **终审修正（W5-A/B/C）**，见 §C6.1（18 场景 + 2 项 force 单列 = 20 评估点）。终审修正后统计：✅ COVERED 6、⚠️ PARTIALLY 3、❌ NOT COVERED 12（含 W5-A `cjk_in_approved_copy` 单列、W5-B approve/reject 拆分、W5-C force 两项单列）。
 - **W4（F-2 设计前置）**：保持 DEFERRED / NOT AUTHORIZED。W1/W2/W3/W5 为 F-2 设计的事实基础，但 F-2 启动决策权在 ChatGPT。
 
 ---
@@ -235,7 +250,7 @@ Gate 有**两个独立调用方**，listing_data 来源不同（VERIFIED，grep 
 | C3 Listing Data 依赖 | 两调用方来源差异 + S10 listing_data=meta["listing_data"]；构建路径 R1 补证 | VERIFIED（源码）/ NOT VERIFIED（真实运行时数据） |
 | C4 人工审批边界 | 发布端点 + Listing Approved gate + S10 + candidate 状态机 | VERIFIED |
 | C5 resume 重评 | R1 补证：resume_workflow 重跑当前阶段 S10→Gate 重评；ListingJob approved 由人工 review 端点写 | VERIFIED（源码）/ NOT VERIFIED（AgentApproval 自动路径） |
-| C6 needs_review 真实原因 | 分级已明；**R1 新增 §C6.1 测试覆盖矩阵（17 场景，七项 NOT COVERED）** | VERIFIED（源码 + 测试枚举）/ NOT VERIFIED（未运行测试） |
+| C6 needs_review 真实原因 | 分级已明；**R1 新增 §C6.1 测试覆盖矩阵（终审修正后 18 场景 + 2 force 单列，12 项 NOT COVERED）** | VERIFIED（源码 + 测试枚举）/ NOT VERIFIED（未运行测试） |
 | C7 审计边界声明 | 全禁令遵循（只读，仅改审计文档） | VERIFIED |
 | C8 后续工作项 | W1/W2/W3/W5 R1 补证完成；W4 保持 DEFERRED | DESIGN PROPOSAL |
 
