@@ -3,6 +3,7 @@ import { Card, Typography, Row, Col, Button, Space } from 'antd'
 import { navigate } from '../../api/publicApi'
 import { SITE_CONFIG } from '../../config/site'
 import PublicLayout, { COLORS } from './PublicLayout'
+import { useSeo } from '../../hooks/useSeo'
 
 const { Title, Text, Paragraph } = Typography
 
@@ -39,6 +40,26 @@ const COOPERATION_TYPES: { title: string; description: string }[] = [
 ]
 
 export default function Cooperation() {
+  // SEO metadata sourced from this page's cooperation models and SITE_CONFIG.
+  // No invented factory, inventory, capacity, or supply-chain control claims.
+  useSeo(
+    'Cooperation — Nuotao Outdoor B2B Wholesale & Sourcing',
+    'Work with Nuotao Outdoor as a retailer, wholesaler, distributor, or sourcing partner. Explore wholesale purchasing, distribution, product sourcing, and long-term supply.',
+    undefined,
+    {
+      path: '/cooperation',
+      jsonLd: {
+        '@type': 'ProfessionalService',
+        name: 'Nuotao Outdoor',
+        description:
+          'Wholesale, distribution, product sourcing, and OEM/ODM cooperation for outdoor retailers and distributors.',
+        url: 'https://b2b.nuotaooutdoor.com/cooperation',
+        email: SITE_CONFIG.contact.email,
+        areaServed: 'Worldwide',
+      },
+    },
+  )
+
   const whatsappHref = `${SITE_CONFIG.contact.whatsappUrl}?text=${encodeURIComponent(
     'Hello Nuotao Outdoor, I would like to discuss a wholesale / B2B enquiry.'
   )}`

@@ -14,6 +14,8 @@ import {
 import { CheckCircleOutlined } from '@ant-design/icons'
 import { publicApi, LeadSubmitResponse } from '../../api/publicApi'
 import PublicLayout, { COLORS } from './PublicLayout'
+import { useSeo } from '../../hooks/useSeo'
+import { SITE_CONFIG } from '../../config/site'
 
 const { Title, Text, Paragraph } = Typography
 const { TextArea } = Input
@@ -54,6 +56,29 @@ export default function RequestQuote({ prefillProduct }: { prefillProduct?: stri
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [successResult, setSuccessResult] = useState<LeadSubmitResponse | null>(null)
+
+  // SEO metadata for the RFQ entry page. Email is read from SITE_CONFIG
+  // (Owner-confirmed public business contact), not a visitor-controlled value.
+  useSeo(
+    'Request a Quote — Nuotao Outdoor B2B Wholesale Enquiry',
+    'Submit a wholesale enquiry to Nuotao Outdoor. Share your business details and the outdoor products you need, and our team will follow up.',
+    undefined,
+    {
+      path: '/request-a-quote',
+      jsonLd: {
+        '@type': 'WebPage',
+        name: 'Request a Quote',
+        description:
+          'Submit a wholesale enquiry to Nuotao Outdoor for lightweight camping and hiking gear.',
+        url: 'https://b2b.nuotaooutdoor.com/request-a-quote',
+        about: {
+          '@type': 'Organization',
+          name: 'Nuotao Outdoor',
+          email: SITE_CONFIG.contact.email,
+        },
+      },
+    },
+  )
 
   const initialProduct = prefillProduct ?? readProductFromQuery()
 

@@ -14,6 +14,8 @@ import userEvent from '@testing-library/user-event'
 import App from '../App'
 import PublicCatalog from '../pages/public/PublicCatalog'
 import RequestQuote from '../pages/public/RequestQuote'
+import About from '../pages/public/About'
+import Cooperation from '../pages/public/Cooperation'
 
 // ---- fetch mocking helpers -------------------------------------------------
 
@@ -61,6 +63,50 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+// ---- SEO metadata (Phase 1A leadgen-01) ------------------------------------
+//
+// The public acquisition pages inject client-side SEO metadata via useSeo:
+// document title, meta description, canonical link, and JSON-LD. These tests
+// assert the hook's output so the acquisition pages carry correct SEO signals
+// without a server-side render.
+
+function headContent(key: string): string | null {
+  const meta = document.head.querySelector(`meta[name="${key}"], meta[property="${key}"]`)
+  return meta?.getAttribute('content') ?? null
+}
+
+describe('Public page SEO metadata', () => {
+  it('About injects title, description, canonical, and Organization JSON-LD', () => {
+    render(<About />)
+    expect(document.title).toMatch(/About Nuotao Outdoor/i)
+    expect(headContent('description')).toMatch(/lightweight camping and hiking gear/i)
+    expect(headContent('og:url')).toContain('/about')
+    const canonical = document.head.querySelector('link[rel="canonical"]')
+    expect(canonical?.getAttribute('href')).toContain('/about')
+    const jsonLd = document.head.querySelector('script[data-seo-jsonld="true"]')
+    expect(jsonLd?.textContent).toMatch(/"@type":\s*"Organization"/)
+  })
+
+  it('Cooperation injects cooperation SEO and ProfessionalService JSON-LD', () => {
+    render(<Cooperation />)
+    expect(document.title).toMatch(/Cooperation/i)
+    expect(headContent('description')).toMatch(/wholesale|distributor|sourcing/i)
+    expect(headContent('og:url')).toContain('/cooperation')
+    const jsonLd = document.head.querySelector('script[data-seo-jsonld="true"]')
+    expect(jsonLd?.textContent).toMatch(/"@type":\s*"ProfessionalService"/)
+  })
+
+  it('RequestQuote injects RFQ SEO and WebPage JSON-LD', () => {
+    vi.stubGlobal('fetch', vi.fn())
+    render(<RequestQuote />)
+    expect(document.title).toMatch(/Request a Quote/i)
+    expect(headContent('description')).toMatch(/wholesale enquiry/i)
+    expect(headContent('og:url')).toContain('/request-a-quote')
+    const jsonLd = document.head.querySelector('script[data-seo-jsonld="true"]')
+    expect(jsonLd?.textContent).toMatch(/"@type":\s*"WebPage"/)
+  })
+})
+
 // ---- Public catalogue ------------------------------------------------------
 
 describe('Public catalogue (no-price showcase)', () => {
@@ -84,7 +130,9 @@ describe('Public catalogue (no-price showcase)', () => {
 
     // Defensive: the mock product intentionally carries no price/internal keys,
     // so nothing numeric-looking priced can leak into the card.
-    const card = screen.getByText('Alpine Four-Season Tent').closest('.ant-card')
+    // Note: the catalogue card is a custom <div class="nuotao-cat-card"> (not an
+    // antd Card) since the 057c7be catalogue redesign, so query that wrapper.
+    const card = screen.getByText('Alpine Four-Season Tent').closest('.nuotao-cat-card')
     expect(card).toBeTruthy()
     expect((card as HTMLElement).textContent).not.toMatch(/[$€£]\s?\d/)
   })
