@@ -15,18 +15,43 @@ business inbox. Design rules from the spec:
   configured, notification is skipped gracefully (a configuration gap, not a
   send failure).
 """
+
 from __future__ import annotations
 
 import logging
-from typing import Any
-from uuid import UUID
-
-from sqlalchemy.ext.asyncio import AsyncSession
+from typing import TYPE_CHECKING, Any
 
 from app.core.config import settings
 from app.services import event_service
 
+if TYPE_CHECKING:
+    from uuid import UUID
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
 logger = logging.getLogger(__name__)
+
+# M2.5.5 security: the Subject line interpolates visitor-submitted fields
+# (company_name). SMTP headers must never contain CR/LF or NUL/Tab (header
+# injection into Bcc/Cc/To). We strip control chars for the header copy only;
+# the stored lead.company_name (DB value) is never modified.
+_SUBJECT_MAX_LEN = 120
+
+
+def _sanitize_subject_field(value: Any, max_len: int = _SUBJECT_MAX_LEN) -> str:
+    """Return a header-safe copy of a visitor-submitted field.
+
+    - Removes ASCII control chars (C0: \\r \\n \\0 \\t and other < 0x20 / 0x7f)
+      and Unicode C1 control chars (U+0080-U+009F) so they cannot inject extra
+      SMTP headers (Bcc/Cc/To).
+    - Preserves legitimate non-ASCII / Unicode company names (only control
+      characters are removed, not non-ASCII text or letters/accents).
+    - Applies a max-length cap to keep the Subject bounded.
+    - Does NOT mutate the stored DB value (caller passes a copy).
+    """
+    text = "" if value is None else str(value)
+    cleaned = "".join(ch for ch in text if ord(ch) >= 0x20 and ch != "\x7f" and not (0x80 <= ord(ch) <= 0x9F))
+    return cleaned.strip()[:max_len]
 
 
 def _recipients() -> list[str]:
@@ -58,7 +83,8 @@ async def notify_new_lead(db: AsyncSession, lead) -> dict[str, Any]:
     # Lazy import to avoid a hard dependency cycle at module load.
     from app.services.email_service import get_email_service
 
-    subject = f"[B2B Lead] New enquiry {lead.reference_number} - {lead.company_name}"
+    subject = f"[B2B Lead] New enquiry {lead.reference_number} - {_sanitize_subject_field(lead.company_name)}"
+    subject = subject[:_SUBJECT_MAX_LEN]
     detail_url = _lead_detail_url(lead.id)
     text_content = (
         f"A new B2B enquiry was submitted from the public website.\n\n"
@@ -77,7 +103,7 @@ async def notify_new_lead(db: AsyncSession, lead) -> dict[str, Any]:
         f"<li><b>Country:</b> {lead.country}</li>"
         f"<li><b>Business type:</b> {lead.business_type}</li></ul>"
         f'<p><a href="{detail_url}">Open in AI OS console (sign-in required)</a></p>'
-        "<p style=\"color:#666\">Full contact details and the enquiry message are "
+        '<p style="color:#666">Full contact details and the enquiry message are '
         "available in the console after sign-in and are intentionally not emailed.</p>"
     )
 
