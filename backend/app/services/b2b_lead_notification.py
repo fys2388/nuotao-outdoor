@@ -84,6 +84,7 @@ async def notify_new_lead(db: AsyncSession, lead) -> dict[str, Any]:
     from app.services.email_service import get_email_service
 
     subject = f"[B2B Lead] New enquiry {lead.reference_number} - {_sanitize_subject_field(lead.company_name)}"
+    subject = subject[:_SUBJECT_MAX_LEN]
     detail_url = _lead_detail_url(lead.id)
     text_content = (
         f"A new B2B enquiry was submitted from the public website.\n\n"
