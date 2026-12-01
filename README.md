@@ -58,3 +58,4 @@ ruff check .    # 代码检查
 ## 工程规范
 
 项目规则、编码规范、AI Agent 开发原则与数据安全原则见根目录 `AGENTS.md`。
+<!-- ci-required-gate gray verification: verify aggregate Check Run (P1 phase 2) -->
