@@ -57,4 +57,4 @@ ruff check .    # 代码检查
 
 ## 工程规范
 
-项目规则、编码规范、AI Agent 开发原则与数据安全原则见根目录 `AGENTS.md`。
+项目规则、编码规范、AI Agent 开发原则与数据安全原则见根目录 `AGENTS.md`。<!-- gate e2e verify: confirm CI Required Gate is enforced as required check (P1 phase 3) -->
