@@ -1,7 +1,8 @@
-# Owner 安全人工事项清单（D8-E Round 6 · P3 + 跨项汇总）
+# Owner 安全人工事项清单（D8-E Round 6 · P3 + 跨项汇总；**Round 7 刷新**）
 
 > **性质**：READ-ONLY EVIDENCE CLOSURE 产物。本清单**只登记需 Owner 在外部系统/控制台人工操作**的事项，DSH **不可代办、未代办**。
 > **生成日期**：2026-12-02。**不重复罗列已被 Owner 明确"暂缓/晚点做"且知情的事项为阻塞项，但保留为开放项。**
+> **🔄 Round 7 刷新（2026-12-03）**：Round 7 复核后**原 9 项 Owner 事项 + 6 项补证事项全部保留、状态不变**（均仍待 Owner，DSH 未代办）。Round 7 仅**细化**第 6 项（CMP Consent Owner 收敛）的收敛建议与前置条件（见 `CMP_CONSENT_ARCHITECTURE_RECONCILIATION.md` §3），并新增对 Round 7 两份 BLOCKED 产物的登记（见 §5）。**未删改任何历史条目，未代替 Owner 操作任何外部账户。**
 
 ---
 
@@ -46,12 +47,48 @@
 
 ---
 
-## 4. 本轮边界重申
+## 5. Round 7 刷新记录（2026-12-03，不改历史条目）
+
+### 5.1 仍待 Owner 人工处理的 8 项（逐项确认，状态不变）
+
+Round 7 逐项复核，以下 8 项**全部仍待 Owner 人工操作，DSH 未代办、不得代办**：
+
+| Round 7 # | 事项 | 对应 §1 条目 | Round 7 状态 |
+|---|---|---|---|
+| F7-1 | **1688 Cookie**：Owner 官方登录 + 安全渠道写入 Secret（DSH 不访问不获取） | §1 #1 | ⛔ **保持 BLOCKED**（轮换机制已就绪，待 Owner 官方登录写入；DSH 不访问 1688、不获取 Cookie） |
+| F7-2 | **Hetzner API Token**：存储到安全渠道 + 最小权限复核（Read & Write 是否可降 Read） | §1 #2 + #3 | ⏳ **待 Owner**（最小权限复核 NOT VERIFIED；存 Secret 为 Owner 知情暂缓项） |
+| F7-3 | **Hetzner 2FA**：Owner 在官方 Console 启用 | §1 #4 | ⏳ **待 Owner**（知情暂缓，保持开放） |
+| F7-4 | **root 密码明文副本处置**：`/root/.hetzner/rescue_root_password_new` 是否保留 | §1 #8 | ⏳ **待 Owner 确认** |
+| F7-5 | **生产插件升级授权**：ElementsKit Lite / Jeg Kit | §1 #5 | ⏳ **待 Owner 新授权**（不得未经授权改生产插件） |
+| F7-6 | **CMP Consent Owner 收敛路径二选一** | §1 #6 | ⏳ **待 Owner 终审**（Round 7 细化两路径 + 前置条件，见 §5.3） |
+| F7-7 | **Purge LiteSpeed Cache** | §1 #7 | ⏳ **待 Owner 手动执行** |
+| F7-8 | **确认接受 Consent Mode 未同意不采集行为** | §1 #9 | ⏳ **待 Owner 确认** |
+
+> **Round 7 边界**：以上 8 项 DSH **一律未执行、未连接任何外部系统、未代 Owner 操作任何账户**（未访问 1688、未登录 Hetzner Console、未改生产插件、未 Purge 缓存、未二选一 CMP 路径）。
+
+### 5.2 Round 7 新增 BLOCKED 产物登记（需 Owner 授权才能解除）
+
+| # | BLOCKED 项 | 阻塞原因 | 需 Owner 授权的访问 | 关联 Round 7 交付 |
+|---|---|---|---|---|
+| B7-1 | CMP Staging 八项场景补测（Network 证据 / New Session / Mobile / 默认 denied / Statistics Only / Reject / Withdraw / 重复 gtag） | 无 CMP Staging + GA4 后台访问 | CMP Staging 浏览器交互 + 真实 GA4 DebugView（§3 N2/N3） | `CMP_STAGING_ROUND7_TEST_EVIDENCE.md`（8/8 NOT VERIFIED） |
+| B7-2 | CI Secret 运行态核验（最近 run / Secret Scanning / 日志 / Artifact / 运行时隔离） | 无 GitHub Actions 运行态访问 | GitHub 只读（`gh run list` / logs / Artifacts）（§3 N6） | `CI_SECRET_RUNTIME_VERIFICATION.md`（运行态 BLOCKED） |
+
+### 5.3 第 6 项（CMP Consent Owner）收敛前置条件细化（不代选）
+
+Round 7 在 `CMP_CONSENT_ARCHITECTURE_RECONCILIATION.md` §3 细化两条收敛路径的**共同前置条件**，供 Owner 决策时一并考虑（**仍不代 Owner 二选一**）：
+1. 先裁定 Hetzner Staging Complianz 是否真激活（`wp plugin list` / 页面源码，解 §1 #6 关联矛盾）。
+2. 补八项场景 Network 原始证据 + 重复 gtag/page_view 检测（同 B7-1）。
+3. 路径 1（回归 Complianz）需生产变更新授权 + 法务文案；路径 2（修订决策承认 Code Snippet）需补齐 Snippet 的同意记录/撤回入口/政策链接并排查双 banner。
+
+---
+
+## 7. 本轮边界重申（Round 6 + Round 7 合并）
 
 - 本清单为**登记**，DSH **未执行**表中任何 Owner 操作。
 - 未读取任何凭据明文；未访问 1688；未改 SSH 密钥；未轮换/撤销任何 Token；未改生产配置。
 - 第 3 节 N1–N6 属**只读补证**，执行仍需 Owner 授权相应访问（本轮无权限，均 NOT VERIFIED）。
+- **Round 7 追加**：未代替 Owner 操作任何外部账户（未访问 1688 / 未登录 Hetzner Console / 未改生产插件 / 未 Purge 缓存 / 未二选一 CMP 路径 / 未连 Staging / 未访问 GA4 后台 / 未连 GitHub Actions）。Round 7 纯只读 + 文档产出。
 
 ---
 
-*Owner 安全人工事项清单：2026-12-02，Round 6 只读证据闭环。DSH 未代办任何 Owner 操作。*
+*Owner 安全人工事项清单：2026-12-02 创建（Round 6），2026-12-03 Round 7 刷新。DSH 未代办任何 Owner 操作；历史条目保留未删改。*
