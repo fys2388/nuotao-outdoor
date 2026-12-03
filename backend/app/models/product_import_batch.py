@@ -40,7 +40,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Index, Integer, Numeric, String, Text, UniqueConstraint, text
+from sqlalchemy import DateTime, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import AI_JSON, Base, TimestampMixin, WorkspaceMixin
@@ -65,9 +65,13 @@ IMPORT_BATCH_STATUSES: tuple[str, ...] = (
 )
 
 # 商品项状态。
+# 注意：`prepared` ≠ `succeeded`。预演（dry-run / 预检查）只把商品项推进到 `prepared`，
+# 表示"已通过预检查、具备进入真实导入的资格"，但**尚未**发生任何真实 WooCommerce 写入。
+# 真实 WC 写入成功后才标记 `succeeded`（ChatGPT R63-REMEDIATION P1-2：预演成功 ≠ 导入成功）。
 IMPORT_BATCH_ITEM_STATUSES: tuple[str, ...] = (
     "pending",  # 待处理
     "running",  # 推送中
+    "prepared",  # 预检查/预演通过，待真实导入（尚未写 WC）
     "succeeded",  # 导入成功（WC 已创建/更新）
     "failed",  # 在重试预算内仍失败
     "skipped",  # 跳过（如命中管制关键词 / 重复 / 不满足上架闸门）
@@ -235,15 +239,10 @@ class MarketPriceSnapshot(Base, TimestampMixin, WorkspaceMixin):
     note: Mapped[str | None] = mapped_column("note", Text, nullable=True)
 
     __table_args__ = (
-        # 同一 (product, market) 保留最新一条即可（历史靠 updated_at 审计）。
+        # 同一 (product, market) 唯一：US / DE 各存一行最新快照。
+        # P1-4：只保留这一个唯一约束，与 Alembic 迁移 0092 一致；移除早期多余的
+        # partial 唯一索引（postgresql_where=TRUE），避免 ORM 与迁移定义不一致。
         UniqueConstraint("product_id", "market", name="uq_market_price_product_market"),
-        Index(
-            "uq_market_price_product_market_active",
-            "product_id",
-            "market",
-            unique=True,
-            postgresql_where=text("TRUE"),
-        ),
     )
 
     def to_dict(self) -> dict[str, Any]:

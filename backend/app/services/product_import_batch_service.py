@@ -124,18 +124,27 @@ async def create_batch(
         if pid in seen:
             continue
         seen.add(pid)
-        product = (await db.execute(select(Product).where(Product.id == pid))).scalar_one_or_none()
+        # P0-2 Workspace 隔离：查询必须限定 workspace_id。跨 workspace 的商品 ID
+        # 视为"不存在"，建 skipped 项，绝不纳入本批次（防止越权访问他人商品）。
+        product = (
+            await db.execute(
+                select(Product).where(
+                    Product.id == pid,
+                    Product.workspace_id == workspace_id,
+                )
+            )
+        ).scalar_one_or_none()
         if product is None:
-            # 商品不存在：直接建一个 skipped 项记录，不抛错（不阻塞整批）。
+            # 商品不存在 / 不属于本 workspace：建 skipped 项，不抛错（不阻塞整批）。
             item = ProductImportBatchItem(
                 workspace_id=workspace_id,
                 batch_id=batch.id,
                 product_id=pid,
                 dedupe_key=f"{pid}",
                 sku="UNKNOWN",
-                name="(product not found)",
+                name="(product not found in workspace)",
                 status="skipped",
-                last_error="product not found at batch creation",
+                last_error="product not found in this workspace at batch creation",
                 payload_snapshot={},
                 processed_at=None,
             )
@@ -185,13 +194,19 @@ async def list_batch_items(db: AsyncSession, *, batch_id: UUID) -> list[ProductI
 
 
 async def _recount_and_advance(db: AsyncSession, batch: ProductImportBatch) -> None:
-    """按商品项实时状态回填批次计数，并推进批次状态机。"""
+    """按商品项实时状态回填批次计数，并推进批次状态机。
+
+    注意：``prepared``（预检查/预演通过、尚未真实导入）视为**未终态**，
+    与 pending/running 一样让批次保持 ``running``，避免"只跑过预演"的批次
+    被误标为 ``succeeded``（ChatGPT R63-REMEDIATION P1-2）。
+    """
     items = await list_batch_items(db, batch_id=batch.id)
     total = len(items)
     succeeded = sum(1 for i in items if i.status == "succeeded")
     failed = sum(1 for i in items if i.status == "failed")
     skipped = sum(1 for i in items if i.status == "skipped")
-    pending_or_running = sum(1 for i in items if i.status in ("pending", "running"))
+    # pending / running / prepared 都算"尚未到达真实导入终态"。
+    pending_or_running = sum(1 for i in items if i.status in ("pending", "running", "prepared"))
 
     batch.total_items = total
     batch.succeeded_items = succeeded
@@ -215,28 +230,57 @@ async def run_batch(
     db: AsyncSession,
     *,
     batch_id: UUID,
+    workspace_id: UUID | None = None,
     max_attempts: int = MAX_ATTEMPTS_PER_ITEM,
     dry_run: bool = False,
+    allow_wc_write: bool = False,
 ) -> ProductImportBatch:
-    """执行批次：逐个（并发=1）推送商品项，实时更新商品级状态。
+    """执行批次（ChatGPT R63-REMEDIATION P0-1 / P0-2 加固）。
+
+    安全语义（默认）
+    ----------------
+    * **默认不写 WooCommerce**：``allow_wc_write=False``（默认）时，本函数只做
+      **预检查 / 编排**（Workspace 归属校验 + 商品存在性 + 幂等），把通过预检查的
+      商品项推进到 ``prepared``，**绝不调用真实 WC 写接口**。这满足 P0-1
+      「默认 run/resume 不得调用真实 WC 写接口」。
+    * **预演 ≠ 导入成功**：``dry_run=True`` 或默认预检查模式把商品项标记为
+      ``prepared``（而非 ``succeeded``）。只有真实 WC 写入成功才标记
+      ``succeeded``（P1-2：预演成功不等于真正导入成功，预演后仍可正常真实执行）。
+    * **真实 WC 写入需显式授权且强制 Draft**：仅当 ``allow_wc_write=True``
+      （Owner 单独授权）时才调用 ``push_product_to_woocommerce``，且强制
+      ``force_status="draft"``，**绝不根据 Product.status 自动 Publish**（P0-1）。
+    * **Workspace 所有权先校验**：若传入 ``workspace_id``，在任何可能改变状态或
+      触发外部请求的动作**之前**校验批次归属；不匹配立即抛错（P0-2：先验证
+      所有权，再执行）。
 
     Args:
         db: 异步会话。
         batch_id: 批次 ID。
+        workspace_id: 调用方 workspace（用于执行前所有权校验；None 跳过该校验，
+            仅供内部/测试使用，生产 API 必须传入）。
         max_attempts: 单项最大尝试次数。
-        dry_run: 仅编排与状态推进，不真正推 WC（用于测试/预演）。
+        dry_run: 仅预检查/编排，不写 WC（标记 prepared）。
+        allow_wc_write: 是否允许真实 WC 写入（默认 False；True 需 Owner 单独授权，
+            且强制 draft）。
 
     Returns:
         更新后的批次实体。
 
     Raises:
-        BatchImportError: 批次不存在或已在终态不可再跑。
+        BatchImportError: 批次不存在 / 已取消 / Workspace 不匹配。
     """
     batch = await get_batch(db, batch_id=batch_id)
     if batch is None:
         raise BatchImportError("BATCH_NOT_FOUND", f"batch {batch_id} not found")
     if batch.status in ("cancelled",):
         raise BatchImportError("BATCH_CANCELLED", "cannot run a cancelled batch")
+
+    # P0-2：先校验 Workspace 所有权，再执行任何改变状态/触发外部请求的动作。
+    if workspace_id is not None and batch.workspace_id != workspace_id:
+        raise BatchImportError(
+            "WORKSPACE_MISMATCH",
+            f"batch {batch_id} does not belong to workspace {workspace_id}",
+        )
 
     # 标记开始。
     from datetime import datetime, timezone
@@ -266,21 +310,30 @@ async def run_batch(
         await db.commit()
 
         try:
-            if dry_run:
-                result: dict[str, Any] = {"success": True, "action": "dry_run"}
-            else:
-                result = await push_product_to_woocommerce(str(item.product_id), db)
-
-            if result.get("success"):
-                item.status = "succeeded"
-                item.wc_product_id = result.get("woocommerce_id")
-                item.wc_action = result.get("action")
+            # P0-1：默认（或 dry_run）不写 WC，只标记 prepared（预检查通过）。
+            if dry_run or not allow_wc_write:
+                result: dict[str, Any] = {
+                    "success": True,
+                    "action": "dry_run" if dry_run else "prepared",
+                }
+                item.status = "prepared"
+                item.wc_product_id = None
+                item.wc_action = result["action"]
                 item.last_error = None
             else:
-                item.status = "failed"
-                item.wc_product_id = result.get("woocommerce_id")
-                item.wc_action = result.get("action")
-                item.last_error = result.get("error") or "unknown error"
+                # 仅在 Owner 显式授权（allow_wc_write=True）下执行真实 WC 写入，
+                # 且强制 draft，绝不自动 Publish（P0-1）。
+                result = await push_product_to_woocommerce(str(item.product_id), db, force_status="draft")
+                if result.get("success"):
+                    item.status = "succeeded"
+                    item.wc_product_id = result.get("woocommerce_id")
+                    item.wc_action = result.get("action")
+                    item.last_error = None
+                else:
+                    item.status = "failed"
+                    item.wc_product_id = result.get("woocommerce_id")
+                    item.wc_action = result.get("action")
+                    item.last_error = result.get("error") or "unknown error"
         except Exception as exc:  # 单项异常不阻塞整批
             item.status = "failed"
             item.last_error = str(exc)[:2000]
@@ -319,15 +372,45 @@ async def run_batch(
 
 
 async def resume_batch(
-    db: AsyncSession, *, batch_id: UUID, max_attempts: int = MAX_ATTEMPTS_PER_ITEM
+    db: AsyncSession,
+    *,
+    batch_id: UUID,
+    workspace_id: UUID | None = None,
+    max_attempts: int = MAX_ATTEMPTS_PER_ITEM,
+    allow_wc_write: bool = False,
 ) -> ProductImportBatch:
-    """恢复批次：仅重试 pending/failed 项（幂等恢复，已成功项跳过）。"""
+    """恢复批次：仅重试未终态项（pending/failed/prepared），已成功项跳过。
+
+    安全语义与 ``run_batch`` 一致（P0-1 / P0-2）：
+    * 先校验 Workspace 所有权（若传入 ``workspace_id``），再执行。
+    * 默认不写 WC（``allow_wc_write=False``），只把可执行项推进到 ``prepared``。
+    * 真实 WC 写入需 ``allow_wc_write=True``（Owner 授权）且强制 draft。
+
+    Raises:
+        BatchImportError: 批次不存在 / 正在运行 / Workspace 不匹配。
+    """
     batch = await get_batch(db, batch_id=batch_id)
     if batch is None:
         raise BatchImportError("BATCH_NOT_FOUND", f"batch {batch_id} not found")
-    if batch.status in ("running",):
-        raise BatchImportError("BATCH_RUNNING", "batch is already running")
-    return await run_batch(db, batch_id=batch_id, max_attempts=max_attempts, dry_run=False)
+    # resume 是**恢复**操作：允许重试未终态项（pending/prepared/failed）及 Worker
+    # 中断遗留的 running 项（ChatGPT P1-1：支持 Worker 中断后的恢复）。
+    # 并发写安全由底层 push_product_to_woocommerce 的**单商品行锁**保证（防重复 POST），
+    # 因此这里不再用批次级 status="running" 拦截（否则预检查后/崩溃后的批次永远无法 resume）。
+    # 若调用方需要严格串行，应在 API/Worker 层保证同一批次不被并发 resume。
+    # P0-2：先校验 Workspace 所有权，再进入执行。
+    if workspace_id is not None and batch.workspace_id != workspace_id:
+        raise BatchImportError(
+            "WORKSPACE_MISMATCH",
+            f"batch {batch_id} does not belong to workspace {workspace_id}",
+        )
+    return await run_batch(
+        db,
+        batch_id=batch_id,
+        workspace_id=workspace_id,
+        max_attempts=max_attempts,
+        dry_run=False,
+        allow_wc_write=allow_wc_write,
+    )
 
 
 async def upsert_market_price_snapshot(

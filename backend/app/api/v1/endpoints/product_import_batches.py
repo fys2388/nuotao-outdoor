@@ -120,6 +120,7 @@ def _map_batch_error(e: BatchImportError) -> HTTPException:
         "BATCH_NOT_FOUND": 404,
         "BATCH_CANCELLED": 409,
         "BATCH_RUNNING": 409,
+        "WORKSPACE_MISMATCH": 403,
         "UNSUPPORTED_MARKET": 400,
         "EMPTY_PRODUCTS": 422,
         "INVALID_DEDUPE_KEY": 422,
@@ -216,7 +217,7 @@ async def get_import_batch(
     }
 
 
-@router.post("/{batch_id}/run", response_model=BatchOut, summary="执行批次（并发=1）")
+@router.post("/{batch_id}/run", response_model=BatchOut, summary="执行批次（并发=1，默认仅预检查不写 WC）")
 async def run_import_batch(
     batch_id: UUID,
     db: DBSession,
@@ -225,28 +226,40 @@ async def run_import_batch(
     req: BatchRunRequest | None = None,
 ) -> BatchOut:
     dry_run = bool(req.dry_run) if req else False
+    # P0-2：把 workspace_id 传入服务，在执行任何改变状态/触发外部请求的动作之前
+    # 先完成 Workspace 所有权校验（run_batch 内部最先校验，不匹配抛 WORKSPACE_MISMATCH）。
+    # P0-1：不通过 API 开启真实 WC 写入（allow_wc_write 恒为 False），默认仅预检查，
+    # 商品项推进到 prepared，绝不调用真实 WC 写接口、绝不自动 Publish。
     try:
-        batch = await run_batch(db, batch_id=batch_id, dry_run=dry_run)
+        batch = await run_batch(
+            db,
+            batch_id=batch_id,
+            workspace_id=workspace_id,
+            dry_run=dry_run,
+            allow_wc_write=False,
+        )
     except BatchImportError as e:
         raise _map_batch_error(e) from e
-    if batch.workspace_id != workspace_id:
-        raise HTTPException(status_code=404, detail={"code": "BATCH_NOT_FOUND", "message": "not found"})
     return _batch_to_out(batch)
 
 
-@router.post("/{batch_id}/resume", response_model=BatchOut, summary="恢复批次（仅重试失败项）")
+@router.post("/{batch_id}/resume", response_model=BatchOut, summary="恢复批次（默认仅预检查不写 WC）")
 async def resume_import_batch(
     batch_id: UUID,
     db: DBSession,
     workspace_id: WorkspaceId,
     _user: CurrentUser,
 ) -> BatchOut:
+    # P0-2：先校验 Workspace 所有权再执行；P0-1：默认不写 WC。
     try:
-        batch = await resume_batch(db, batch_id=batch_id)
+        batch = await resume_batch(
+            db,
+            batch_id=batch_id,
+            workspace_id=workspace_id,
+            allow_wc_write=False,
+        )
     except BatchImportError as e:
         raise _map_batch_error(e) from e
-    if batch.workspace_id != workspace_id:
-        raise HTTPException(status_code=404, detail={"code": "BATCH_NOT_FOUND", "message": "not found"})
     return _batch_to_out(batch)
 
 
