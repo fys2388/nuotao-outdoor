@@ -1,0 +1,68 @@
+name: Verify WC Runtime Auth (read-only)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Read-only WC runtime auth verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify WooCommerce auth via backend's own client
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: 22
+          script: |
+            echo "=== backend service status ==="
+            systemctl is-active nuotao-backend 2>&1 || echo "service check n/a"
+            echo ""
+            echo "=== locate backend venv python ==="
+            PY=""
+            for p in /opt/nuotao-ai-os/backend/.venv/bin/python /opt/nuotao/backend/.venv/bin/python; do
+              if [ -x "$p" ]; then PY="$p"; echo "found python: $p"; break; fi
+            done
+            if [ -z "$PY" ]; then echo "ERROR: backend venv python not found"; exit 1; fi
+            echo ""
+            echo "=== run read-only WC verification using backend's own client ==="
+            "$PY" - <<'PYEOF'
+            import sys, json
+            backend_dirs = ["/opt/nuotao-ai-os/backend", "/opt/nuotao/backend"]
+            for d in backend_dirs:
+                sys.path.insert(0, d)
+            from app.services import woocommerce_sync_service as wc
+            import requests
+
+            print("WC_URL =", wc.WC_URL)
+            print("WC_CONSUMER_KEY len =", len(wc.WC_CONSUMER_KEY or ""), "prefix", (wc.WC_CONSUMER_KEY or "")[:3] + "***")
+            print("WC_CONSUMER_SECRET len =", len(wc.WC_CONSUMER_SECRET or ""), "prefix", (wc.WC_CONSUMER_SECRET or "")[:3] + "***")
+            print("")
+
+            base = wc.WC_URL.rstrip("/")
+            ok = True
+            for pid in (2818, 2864):
+                url = f"{base}/wp-json/wc/v3/products/{pid}"
+                try:
+                    r = requests.get(url, auth=wc._get_wc_auth(), headers=wc._get_wc_headers(), timeout=30)
+                    print(f"--- GET product {pid} ---")
+                    print("  HTTP", r.status_code)
+                    try:
+                        b = r.json()
+                        print("  id    =", b.get("id"))
+                        print("  sku   =", b.get("sku"))
+                        print("  status=", b.get("status"))
+                        print("  price =", b.get("price"))
+                        print("  images=", len(b.get("images") or []))
+                        print("  name  =", (b.get("name") or "")[:60])
+                    except Exception:
+                        print("  body not json")
+                    if r.status_code != 200:
+                        ok = False
+                except Exception as e:
+                    print(f"--- GET product {pid} error --- {type(e).__name__}: {e}")
+                    ok = False
+            print("")
+            print("RESULT:", "PASS - 2818/2864 auth OK" if ok else "FAIL - auth problem")
+            PYEOF
