@@ -1,0 +1,45 @@
+name: Three-Site Delivery Baseline (read-only)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  baseline:
+    name: Measure three-site public reachability (clean network)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe B2C / B2B / Admin from clean network
+        shell: bash
+        run: |
+          set +e
+          probe () {
+            local label="$1"; local url="$2"
+            # 抓状态码 + X-WP-Total(若有)
+            resp=$(curl -sS -D - -o /dev/null --max-time 25 "$url" 2>&1)
+            code=$(echo "$resp" | grep -iE "^HTTP/" | tail -1 | awk '{print $2}')
+            total=$(echo "$resp" | grep -iE "^x-wp-total:" | tail -1 | tr -d '\r' | awk '{print $2}')
+            if [ -z "$code" ]; then code="UNREACHABLE"; fi
+            printf "  %-8s %-55s HTTP %-11s X-WP-Total=%s\n" "$label" "$url" "$code" "${total:-n/a}"
+          }
+          echo "=== Three-Site Public Reachability (from GitHub Actions / Azure clean network) ==="
+          echo "Measured at: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          echo ""
+          echo "-- Reachability --"
+          probe "B2C"   "https://nuotaooutdoor.com/"
+          probe "B2C"   "https://nuotaooutdoor.com/shop/"
+          probe "B2B"   "https://b2b.nuotaooutdoor.com/"
+          probe "Admin" "https://admin.nuotaooutdoor.com/"
+          echo ""
+          echo "-- Visible product counts (consumer Store API, X-WP-Total) --"
+          probe "B2C-api" "https://nuotaooutdoor.com/wp-json/wc/store/v1/products?per_page=1"
+          probe "B2B-api" "https://b2b.nuotaooutdoor.com/wp-json/wc/store/v1/products?per_page=1"
+          echo ""
+          echo "-- Backend health (FastAPI) --"
+          probe "B2C-api" "https://nuotaooutdoor.com/api/v1/readyz"
+          probe "Admin"   "https://admin.nuotaooutdoor.com/api/v1/readyz"
+          echo ""
+          echo "=== Repeat B2B x3 to gauge stability (proxy-independent) ==="
+          for i in 1 2 3; do
+            c=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 20 "https://b2b.nuotaooutdoor.com/" 2>/dev/null)
+            echo "  B2B try $i: HTTP ${c:-UNREACHABLE}"
+          done
