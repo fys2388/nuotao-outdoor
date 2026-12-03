@@ -19,50 +19,60 @@ jobs:
             echo "=== backend service status ==="
             systemctl is-active nuotao-backend 2>&1 || echo "service check n/a"
             echo ""
-            echo "=== locate backend venv python ==="
+            echo "=== [A] running uvicorn process loaded credentials? (/proc/PID/environ) ==="
+            UPID=$(pgrep -f "uvicorn" | head -1)
+            echo "uvicorn PID = $UPID"
+            if [ -n "$UPID" ] && [ -r "/proc/$UPID/environ" ]; then
+              tr '\0' '\n' < "/proc/$UPID/environ" | grep -E "^WOOCOMMERCE_(BASE_URL|URL|CONSUMER_KEY|CONSUMER_SECRET)=" \
+                | sed -E 's/=(.{0,3}).*/=\1***/' \
+                | awk -F= '{print "  "$1" len="length($0)-length($1)-1" prefix="substr($2,1,3)"***"}'
+            else
+              echo "  cannot read /proc/$UPID/environ (perm or no proc)"
+            fi
+            echo ""
+            echo "=== [B] .env on disk: are the 4 WC fields real (not placeholders)? ==="
+            ENVF=/opt/nuotao-ai-os/backend/.env
+            grep -E "^WOOCOMMERCE_(BASE_URL|URL|CONSUMER_KEY|CONSUMER_SECRET)=" "$ENVF" \
+              | sed -E 's/=(.{0,3}).*/=\1***/' \
+              | awk -F= '{print "  "$1" len="length($0)-length($1)-1" prefix="substr($2,1,3)"***"}'
+            echo ""
+            echo "=== [C] read-only GET using backend venv + sourced .env ==="
             PY=""
             for p in /opt/nuotao-ai-os/backend/.venv/bin/python /opt/nuotao/backend/.venv/bin/python; do
-              if [ -x "$p" ]; then PY="$p"; echo "found python: $p"; break; fi
+              if [ -x "$p" ]; then PY="$p"; echo "python: $p"; break; fi
             done
             if [ -z "$PY" ]; then echo "ERROR: backend venv python not found"; exit 1; fi
-            echo ""
-            echo "=== run read-only WC verification using backend's own client ==="
+            cd /opt/nuotao-ai-os/backend 2>/dev/null || cd /opt/nuotao/backend
+            set -a; . ./.env; set +a
             "$PY" - <<'PYEOF'
-            import sys, json
-            backend_dirs = ["/opt/nuotao-ai-os/backend", "/opt/nuotao/backend"]
-            for d in backend_dirs:
+            import sys
+            for d in ["/opt/nuotao-ai-os/backend", "/opt/nuotao/backend"]:
                 sys.path.insert(0, d)
-            from app.services import woocommerce_sync_service as wc
-            import requests
-
-            print("WC_URL =", wc.WC_URL)
-            print("WC_CONSUMER_KEY len =", len(wc.WC_CONSUMER_KEY or ""), "prefix", (wc.WC_CONSUMER_KEY or "")[:3] + "***")
-            print("WC_CONSUMER_SECRET len =", len(wc.WC_CONSUMER_SECRET or ""), "prefix", (wc.WC_CONSUMER_SECRET or "")[:3] + "***")
-            print("")
-
-            base = wc.WC_URL.rstrip("/")
+            import os, requests
+            key = os.getenv("WOOCOMMERCE_CONSUMER_KEY", "")
+            sec = os.getenv("WOOCOMMERCE_CONSUMER_SECRET", "")
+            url = os.getenv("WOOCOMMERCE_BASE_URL") or os.getenv("WOOCOMMERCE_URL") or "https://nuotaooutdoor.com"
+            print("WC_URL =", url)
+            print("KEY len =", len(key), "prefix", key[:3] + "***")
+            print("SECRET len =", len(sec), "prefix", sec[:3] + "***")
+            base = url.rstrip("/")
             ok = True
             for pid in (2818, 2864):
-                url = f"{base}/wp-json/wc/v3/products/{pid}"
+                u = f"{base}/wp-json/wc/v3/products/{pid}"
                 try:
-                    r = requests.get(url, auth=wc._get_wc_auth(), headers=wc._get_wc_headers(), timeout=30)
-                    print(f"--- GET product {pid} ---")
-                    print("  HTTP", r.status_code)
+                    r = requests.get(u, auth=(key, sec), headers={"Content-Type": "application/json"}, timeout=30)
+                    print(f"--- GET product {pid} --- HTTP {r.status_code}")
                     try:
                         b = r.json()
-                        print("  id    =", b.get("id"))
-                        print("  sku   =", b.get("sku"))
-                        print("  status=", b.get("status"))
-                        print("  price =", b.get("price"))
-                        print("  images=", len(b.get("images") or []))
-                        print("  name  =", (b.get("name") or "")[:60])
+                        print("  id=", b.get("id"), " sku=", b.get("sku"), " status=", b.get("status"),
+                              " price=", b.get("price"), " images=", len(b.get("images") or []),
+                              " name=", (b.get("name") or "")[:50])
                     except Exception:
                         print("  body not json")
                     if r.status_code != 200:
                         ok = False
                 except Exception as e:
-                    print(f"--- GET product {pid} error --- {type(e).__name__}: {e}")
+                    print(f"--- GET product {pid} error {type(e).__name__}: {e}")
                     ok = False
-            print("")
             print("RESULT:", "PASS - 2818/2864 auth OK" if ok else "FAIL - auth problem")
             PYEOF
