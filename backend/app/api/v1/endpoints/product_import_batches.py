@@ -4,12 +4,17 @@
 - POST /product-import-batches              创建批次（幂等，by dedupe_key）
 - GET  /product-import-batches              列批次
 - GET  /product-import-batches/{id}         查批次（含商品项）
-- POST /product-import-batches/{id}/run     执行批次（并发=1，逐项推 WC）
-- POST /product-import-batches/{id}/resume  恢复批次（仅重试 pending/failed）
+- POST /product-import-batches/{id}/run     投递批次到后台 Worker（**异步**，立即返回 queued）
+- POST /product-import-batches/{id}/resume  恢复批次（**异步**重投，仅重试未终态项）
 - POST /product-import-batches/{id}/cancel  取消批次
 
+异步执行（ChatGPT R63-REMEDIATION P1-1）：run/resume **不在 HTTP 请求内同步跑完批次**，
+只把批次投递到现有 Redis Worker（``task_queue`` stream），由专用 Product Batch Executor
+调用 ``run_batch(..., allow_wc_write=False)``（仅预检查）。本层返回批次 ID + 投递确认
+（``status=queued``），批次真实状态机（pending→running→…）请轮询 ``GET /{id}``。
+
 安全边界：本层**不自动 Publish、不自动建 WC Draft、不跑生产 Migration**——
-真正 WC 写仍走 push_product_to_woocommerce（其内部按 ListingJob/闸门语义）。
+本阶段 executor ``allow_wc_write`` 恒为 ``False``，绝不触发真实 WooCommerce 写请求。
 批量 Publish / 单商品 Draft 需 Owner 单独批准，不在本编排路径默认执行。
 """
 
@@ -25,15 +30,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.endpoints.auth import get_current_user, get_current_workspace_id
 from app.core.database import get_db
+from app.core.tracing import get_trace_id
 from app.models.product_import_batch import ProductImportBatch
 from app.schemas.user import UserResponse
 from app.services.product_import_batch_service import (
     BatchImportError,
     create_batch,
+    enqueue_batch_run,
     get_batch,
     list_batch_items,
-    resume_batch,
-    run_batch,
 )
 
 router = APIRouter(prefix="/product-import-batches", tags=["product-import-batches"])
@@ -96,6 +101,20 @@ class BatchRunRequest(BaseModel):
     """执行批次入参。"""
 
     dry_run: bool = Field(default=False, description="仅编排不真正推 WC")
+
+
+class BatchRunQueuedOut(BaseModel):
+    """批次投递（run/resume）出参：立即返回，不在 HTTP 内同步执行。
+
+    ``status`` 是本次**投递**的确认（恒为 ``queued``）；批次的真实状态机
+    （pending→running→…）请轮询 ``GET /{batch_id}``。
+    """
+
+    batch_id: str
+    status: str = Field(description="投递确认：queued")
+    task_id: str = Field(description="后台任务（AgentTask）ID，可用其 trace_id 关联")
+    task_status: str = Field(description="后台任务当前状态（pending/running/…）")
+    trace_id: str | None = Field(default=None, description="批次↔任务关联的 trace_id")
 
 
 def _batch_to_out(b: ProductImportBatch) -> BatchOut:
@@ -217,50 +236,87 @@ async def get_import_batch(
     }
 
 
-@router.post("/{batch_id}/run", response_model=BatchOut, summary="执行批次（并发=1，默认仅预检查不写 WC）")
+@router.post(
+    "/{batch_id}/run",
+    response_model=BatchRunQueuedOut,
+    summary="投递批次到后台 Worker（异步；本阶段仅预检查不写 WC）",
+)
 async def run_import_batch(
     batch_id: UUID,
     db: DBSession,
     workspace_id: WorkspaceId,
     _user: CurrentUser,
     req: BatchRunRequest | None = None,
-) -> BatchOut:
-    dry_run = bool(req.dry_run) if req else False
-    # P0-2：把 workspace_id 传入服务，在执行任何改变状态/触发外部请求的动作之前
-    # 先完成 Workspace 所有权校验（run_batch 内部最先校验，不匹配抛 WORKSPACE_MISMATCH）。
-    # P0-1：不通过 API 开启真实 WC 写入（allow_wc_write 恒为 False），默认仅预检查，
-    # 商品项推进到 prepared，绝不调用真实 WC 写接口、绝不自动 Publish。
+) -> BatchRunQueuedOut:
+    """投递批次执行到后台 Worker，**立即返回**，不在 HTTP 请求内同步跑完整批。
+
+    ChatGPT R63-REMEDIATION P1-1：批次创建/触发后由现有 Redis Worker（Product
+    Batch Executor）异步执行 ``run_batch(..., allow_wc_write=False)``（仅预检查，
+    商品项推进到 ``prepared``，绝不触发真实 WooCommerce 写/Publish）。本端点只做
+    投递 + 立即返回 queued；批次真实状态请轮询 ``GET /{batch_id}``。
+
+    安全边界（不变）：``allow_wc_write`` 恒为 ``False``；``enqueue_batch_run`` 内部
+    最先强制校验 Workspace 归属（不匹配抛 ``WORKSPACE_MISMATCH``）。
+    ``req.dry_run`` 在本阶段与默认行为一致（本就不写 WC），保留仅为 API 兼容。
+    """
+    _ = bool(req.dry_run) if req else False  # 阶段性保留入参；本阶段恒预检查
     try:
-        batch = await run_batch(
+        task, _dispatched = await enqueue_batch_run(
             db,
             batch_id=batch_id,
             workspace_id=workspace_id,
-            dry_run=dry_run,
-            allow_wc_write=False,
+            trace_id=get_trace_id(),
         )
     except BatchImportError as e:
         raise _map_batch_error(e) from e
-    return _batch_to_out(batch)
+    return BatchRunQueuedOut(
+        batch_id=str(batch_id),
+        status="queued",
+        task_id=str(task.id),
+        task_status=task.status,
+        trace_id=task.trace_id,
+    )
 
 
-@router.post("/{batch_id}/resume", response_model=BatchOut, summary="恢复批次（默认仅预检查不写 WC）")
+@router.post(
+    "/{batch_id}/resume",
+    response_model=BatchRunQueuedOut,
+    summary="恢复批次（Worker 中断后重新投递，仅重试未终态项）",
+)
 async def resume_import_batch(
     batch_id: UUID,
     db: DBSession,
     workspace_id: WorkspaceId,
     _user: CurrentUser,
-) -> BatchOut:
-    # P0-2：先校验 Workspace 所有权再执行；P0-1：默认不写 WC。
+) -> BatchRunQueuedOut:
+    """恢复批次：把未终态商品项交回后台 Worker 重新执行（中断恢复路径）。
+
+    ChatGPT R63-REMEDIATION P1-1：resume 与 run 一样走**异步投递**——
+    ``enqueue_batch_run`` 复用/重置该批次的唯一后台任务行（终态则重置为
+    ``pending`` 并以递增 attempt 重投），Worker 端 ``run_batch`` 仅重试
+    pending/failed/running 项，已 succeeded 项跳过。本端点立即返回 queued。
+    """
+    batch = await get_batch(db, batch_id=batch_id)
+    if batch is None or batch.workspace_id != workspace_id:
+        raise HTTPException(status_code=404, detail={"code": "BATCH_NOT_FOUND", "message": "not found"})
+    if batch.status == "cancelled":
+        raise HTTPException(status_code=409, detail={"code": "BATCH_CANCELLED", "message": "batch cancelled"})
     try:
-        batch = await resume_batch(
+        task, _dispatched = await enqueue_batch_run(
             db,
             batch_id=batch_id,
             workspace_id=workspace_id,
-            allow_wc_write=False,
+            trace_id=batch.trace_id or get_trace_id(),
         )
     except BatchImportError as e:
         raise _map_batch_error(e) from e
-    return _batch_to_out(batch)
+    return BatchRunQueuedOut(
+        batch_id=str(batch_id),
+        status="queued",
+        task_id=str(task.id),
+        task_status=task.status,
+        trace_id=task.trace_id,
+    )
 
 
 @router.post("/{batch_id}/cancel", response_model=BatchOut, summary="取消批次")

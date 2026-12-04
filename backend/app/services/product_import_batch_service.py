@@ -22,12 +22,14 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.agent_runtime import AgentTask
 from app.models.product import Product
 from app.models.product_import_batch import (
     IMPORT_MARKETS,
@@ -43,6 +45,11 @@ logger = logging.getLogger(__name__)
 
 # 单商品项最大尝试次数（含首次）。超过后标记 failed。
 MAX_ATTEMPTS_PER_ITEM = 3
+
+# ChatGPT R63-REMEDIATION P1-1：批次不再是 HTTP 请求内同步执行，而是投递到现有
+# Redis Streams（task_queue）由 Worker 异步执行。``BATCH_TASK_KIND`` 是后台任务
+# payload 里的 kind 标记，Worker 据此把消息路由到专用 Product Batch Executor。
+BATCH_TASK_KIND = "product_import_batch"
 
 
 class BatchImportError(Exception):
@@ -181,6 +188,135 @@ async def create_batch(
 async def get_batch(db: AsyncSession, *, batch_id: UUID) -> ProductImportBatch | None:
     """按 ID 取批次。"""
     return (await db.execute(select(ProductImportBatch).where(ProductImportBatch.id == batch_id))).scalar_one_or_none()
+
+
+async def enqueue_batch_run(
+    db: AsyncSession,
+    *,
+    batch_id: UUID,
+    workspace_id: UUID,
+    trace_id: str | None = None,
+) -> tuple[AgentTask, bool]:
+    """把一个批次的执行投递到现有 Redis Worker（ChatGPT R63-REMEDIATION P1-1）。
+
+    **不在 HTTP 请求内同步跑完批次**：本函数只创建（或复用）一个最小后台任务行
+    （``AgentTask``，``input={"kind": BATCH_TASK_KIND, "batch_id": ...}``），并把它
+    ``enqueue_task`` 到现有 ``task_queue`` stream。真正的批次执行由 Worker 的
+    Product Batch Executor 调用 ``run_batch(..., allow_wc_write=False)`` 完成。
+
+    复用而非新建：
+    * 队列：``app.services.task_queue``（Redis Streams producer）。
+    * 任务行 / 审计：``AgentTask`` + ``event_service``。
+    * 关联：``AgentTask.trace_id`` 与 ``ProductImportBatch.trace_id`` 写同一个
+      ``trace_id``，任务事件也带该 ``trace_id``，实现任务↔批次全链路关联。
+
+    幂等 / 恢复语义（任务行为真相源）：
+    * 无任务行 → 新建 ``pending`` 任务并入队（attempt 从 1 开始）。
+    * 已有任务且 ``pending``（已排队未跑）或 ``running``（Worker 正在跑）→ 直接复用，
+      **不重复入队**（同一批次任一时刻只有一个活跃任务，配合 Worker 的幂等 DB guard
+      保证同一批次不被并发 run）。
+    * 已有任务且到达终态（``completed``/``failed``/``cancelled``，例如上次预检查跑完
+      或中断后）→ 重置为 ``pending`` 并以 ``attempt_count+1`` 重新入队，实现
+      ``resume`` 的中断恢复（保留任务行的完整审计历史）。
+
+    Returns:
+        (task, dispatched)：``dispatched=True`` 表示本次发生了新的入队（新建或恢复重投）；
+        ``False`` 表示任务已在队列中/正在执行，无需重复入队。
+
+    Raises:
+        BatchImportError: 批次不存在 / Workspace 不匹配。
+    """
+    batch = await get_batch(db, batch_id=batch_id)
+    if batch is None or batch.workspace_id != workspace_id:
+        raise BatchImportError("BATCH_NOT_FOUND", f"batch {batch_id} not found in workspace {workspace_id}")
+
+    from app.core.tracing import new_trace_id
+
+    trace_id = trace_id or new_trace_id()
+    # 任务↔批次用同一 trace_id 关联（批次行尚无 trace 时回填）。
+    if not batch.trace_id:
+        batch.trace_id = trace_id
+
+    idempotency_key = f"{BATCH_TASK_KIND}:{batch_id}"
+    existing = (
+        await db.execute(
+            select(AgentTask).where(
+                AgentTask.workspace_id == workspace_id,
+                AgentTask.idempotency_key == idempotency_key,
+            )
+        )
+    ).scalar_one_or_none()
+
+    dispatched = False
+    if existing is None:
+        task = AgentTask(
+            workspace_id=workspace_id,
+            agent_id=None,  # 非法 LLM Agent：批次导入是普通后台作业
+            input={"kind": BATCH_TASK_KIND, "batch_id": str(batch_id)},
+            status="pending",
+            business_scope="SHARED",
+            idempotency_key=idempotency_key,
+            trace_id=trace_id,
+        )
+        db.add(task)
+        await db.flush()
+        attempt = 1
+        dispatched = True
+    else:
+        task = existing
+        task.trace_id = task.trace_id or trace_id
+        if task.status in ("pending", "running"):
+            # 已排队 / 正在执行：幂等复用，绝不重复入队。
+            await db.commit()
+            return task, False
+        # 终态 → 恢复（resume）：重置为 pending 并以递增 attempt 重新入队。
+        task.status = "pending"
+        task.error_message = None
+        task.result = {}
+        task.completed_at = None
+        task.started_at = None
+        attempt = (task.attempt_count or 0) + 1
+        dispatched = True
+
+    from app.services import task_queue
+
+    await task_queue.enqueue_task(
+        task_queue.get_queue_backend(),
+        workspace_id=workspace_id,
+        task_id=task.id,
+        attempt=attempt,
+        idempotency_key=idempotency_key,
+    )
+    task.enqueued_at = datetime.now(timezone.utc)
+    # 审计事件：把"批次 → 后台任务"用同一 trace_id 关联落 event_log（P1-1 / 要求 #8）。
+    from app.services import event_service
+
+    await event_service.create_event(
+        db,
+        workspace_id=workspace_id,
+        event_type="product_import_batch.task_enqueued",
+        entity_type="product_import_batch",
+        entity_id=str(batch_id),
+        payload={
+            "task_id": str(task.id),
+            "task_status": task.status,
+            "attempt": attempt,
+            "batch_id": str(batch_id),
+            "kind": BATCH_TASK_KIND,
+        },
+        trace_id=trace_id,
+        commit=False,
+    )
+    await db.commit()
+    await db.refresh(task)
+    logger.info(
+        "import_batch_task_enqueued batch_id=%s task_id=%s attempt=%s trace=%s",
+        batch_id,
+        task.id,
+        attempt,
+        trace_id,
+    )
+    return task, dispatched
 
 
 async def list_batch_items(db: AsyncSession, *, batch_id: UUID) -> list[ProductImportBatchItem]:
