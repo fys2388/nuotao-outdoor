@@ -230,7 +230,7 @@ async def run_batch(
     db: AsyncSession,
     *,
     batch_id: UUID,
-    workspace_id: UUID | None = None,
+    workspace_id: UUID,
     max_attempts: int = MAX_ATTEMPTS_PER_ITEM,
     dry_run: bool = False,
     allow_wc_write: bool = False,
@@ -256,8 +256,8 @@ async def run_batch(
     Args:
         db: 异步会话。
         batch_id: 批次 ID。
-        workspace_id: 调用方 workspace（用于执行前所有权校验；None 跳过该校验，
-            仅供内部/测试使用，生产 API 必须传入）。
+        workspace_id: 调用方 workspace，**必填**（R63-REMEDIATION-R2：强制所有权校验，
+            不再允许 None 跳过；内部/测试也必须传正确 workspace）。
         max_attempts: 单项最大尝试次数。
         dry_run: 仅预检查/编排，不写 WC（标记 prepared）。
         allow_wc_write: 是否允许真实 WC 写入（默认 False；True 需 Owner 单独授权，
@@ -275,8 +275,8 @@ async def run_batch(
     if batch.status in ("cancelled",):
         raise BatchImportError("BATCH_CANCELLED", "cannot run a cancelled batch")
 
-    # P0-2：先校验 Workspace 所有权，再执行任何改变状态/触发外部请求的动作。
-    if workspace_id is not None and batch.workspace_id != workspace_id:
+    # P0-2 / R2：workspace_id 必填，执行前强制校验所有权。
+    if batch.workspace_id != workspace_id:
         raise BatchImportError(
             "WORKSPACE_MISMATCH",
             f"batch {batch_id} does not belong to workspace {workspace_id}",
@@ -298,15 +298,18 @@ async def run_batch(
         if item.status == "running":
             # 上一次中断遗留的 running：允许本次重跑（视为恢复）。
             pass
-        if item.attempt_count >= max_attempts:
-            item.status = "failed"
-            item.last_error = item.last_error or f"exceeded max attempts ({max_attempts})"
-            await _recount_and_advance(db, batch)
-            await db.commit()
-            continue
+        # attempt_count 仅在**真实 WC 写入**时消耗（R2：prepared/预演不是真实执行尝试，
+        # 不得因预演而占用真实导入的尝试预算）。预演项 attempt_count 保持不变，
+        # 后续真实执行仍按原预算推进。
+        if not (dry_run or not allow_wc_write):
+            if item.attempt_count >= max_attempts:
+                item.status = "failed"
+                item.last_error = item.last_error or f"exceeded max attempts ({max_attempts})"
+                await _recount_and_advance(db, batch)
+                await db.commit()
+                continue
 
         item.status = "running"
-        item.attempt_count += 1
         await db.commit()
 
         try:
@@ -322,7 +325,8 @@ async def run_batch(
                 item.last_error = None
             else:
                 # 仅在 Owner 显式授权（allow_wc_write=True）下执行真实 WC 写入，
-                # 且强制 draft，绝不自动 Publish（P0-1）。
+                # 且强制 draft，绝不自动 Publish（P0-1）。真实执行才消耗尝试次数。
+                item.attempt_count += 1
                 result = await push_product_to_woocommerce(str(item.product_id), db, force_status="draft")
                 if result.get("success"):
                     item.status = "succeeded"
@@ -348,16 +352,22 @@ async def run_batch(
         await _recount_and_advance(db, batch)
         await db.commit()
 
-    # 收尾：推进批次状态 + finished_at。
+    # 收尾：推进批次状态，并让 finished_at 与实际批次状态一致（R2）。
+    # 仅当批次到达**终态**（succeeded/partial/failed）时才设置 finished_at；
+    # 若批次仍为 running（如预演后所有项停在 prepared，属未终态），则 finished_at
+    # 保持 None，避免"状态=running 却带 finished_at"的不一致。
     await _recount_and_advance(db, batch)
-    pending_left = any(i.status in ("pending", "running") for i in await list_batch_items(db, batch_id=batch.id))
-    if not pending_left:
+    if batch.status in ("succeeded", "partial", "failed"):
         from datetime import (
             datetime as _dt2,
             timezone as _tz2,
         )
 
-        batch.finished_at = _dt2.now(_tz2.utc)
+        if batch.finished_at is None:
+            batch.finished_at = _dt2.now(_tz2.utc)
+    else:
+        # 非终态（running/pending）不应有 finished_at，重置以保持一致。
+        batch.finished_at = None
     await db.commit()
     await db.refresh(batch)
     logger.info(
@@ -375,19 +385,19 @@ async def resume_batch(
     db: AsyncSession,
     *,
     batch_id: UUID,
-    workspace_id: UUID | None = None,
+    workspace_id: UUID,
     max_attempts: int = MAX_ATTEMPTS_PER_ITEM,
     allow_wc_write: bool = False,
 ) -> ProductImportBatch:
     """恢复批次：仅重试未终态项（pending/failed/prepared），已成功项跳过。
 
-    安全语义与 ``run_batch`` 一致（P0-1 / P0-2）：
-    * 先校验 Workspace 所有权（若传入 ``workspace_id``），再执行。
+    安全语义与 ``run_batch`` 一致（P0-1 / P0-2 / R2）：
+    * ``workspace_id`` **必填**，执行前强制校验批次所有权。
     * 默认不写 WC（``allow_wc_write=False``），只把可执行项推进到 ``prepared``。
     * 真实 WC 写入需 ``allow_wc_write=True``（Owner 授权）且强制 draft。
 
     Raises:
-        BatchImportError: 批次不存在 / 正在运行 / Workspace 不匹配。
+        BatchImportError: 批次不存在 / Workspace 不匹配。
     """
     batch = await get_batch(db, batch_id=batch_id)
     if batch is None:
@@ -397,12 +407,7 @@ async def resume_batch(
     # 并发写安全由底层 push_product_to_woocommerce 的**单商品行锁**保证（防重复 POST），
     # 因此这里不再用批次级 status="running" 拦截（否则预检查后/崩溃后的批次永远无法 resume）。
     # 若调用方需要严格串行，应在 API/Worker 层保证同一批次不被并发 resume。
-    # P0-2：先校验 Workspace 所有权，再进入执行。
-    if workspace_id is not None and batch.workspace_id != workspace_id:
-        raise BatchImportError(
-            "WORKSPACE_MISMATCH",
-            f"batch {batch_id} does not belong to workspace {workspace_id}",
-        )
+    # P0-2 / R2：所有权校验交给 run_batch 的强制逻辑（workspace_id 必填）。
     return await run_batch(
         db,
         batch_id=batch_id,

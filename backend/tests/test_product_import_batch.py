@@ -194,14 +194,14 @@ async def test_run_batch_all_succeed(db_session, monkeypatch):
     monkeypatch.setattr(svc, "push_product_to_woocommerce", _fake_push)
 
     # 默认（不授权写 WC）：仅预检查，商品推进到 prepared，不调用真实 WC 写。
-    prepared = await svc.run_batch(db_session, batch_id=batch.id)
+    prepared = await svc.run_batch(db_session, batch_id=batch.id, workspace_id=ws)
     assert prepared.status == "running"  # prepared 视为未终态
     items = await svc.list_batch_items(db_session, batch_id=batch.id)
     assert all(i.status == "prepared" for i in items)
     assert all(i.wc_product_id is None for i in items)
 
     # Owner 显式授权写 WC（allow_wc_write=True）：真实写入且强制 draft → succeeded。
-    done = await svc.run_batch(db_session, batch_id=batch.id, allow_wc_write=True)
+    done = await svc.run_batch(db_session, batch_id=batch.id, workspace_id=ws, allow_wc_write=True)
     assert done.status == "succeeded"
     assert done.succeeded_items == 3
     assert done.failed_items == 0
@@ -210,7 +210,7 @@ async def test_run_batch_all_succeed(db_session, monkeypatch):
     assert all(i.status == "succeeded" for i in items)
     assert all(i.wc_action == "create" for i in items)
     # 幂等：重跑不改变已成功计数（已成功项跳过）。
-    again = await svc.run_batch(db_session, batch_id=batch.id, allow_wc_write=True)
+    again = await svc.run_batch(db_session, batch_id=batch.id, workspace_id=ws, allow_wc_write=True)
     assert again.succeeded_items == 3
 
 
@@ -239,7 +239,7 @@ async def test_run_batch_partial_failure_then_resume(db_session, monkeypatch):
 
     monkeypatch.setattr(svc, "push_product_to_woocommerce", _fake_push)
 
-    done = await svc.run_batch(db_session, batch_id=batch.id, allow_wc_write=True)
+    done = await svc.run_batch(db_session, batch_id=batch.id, workspace_id=ws, allow_wc_write=True)
     assert done.status == "partial"
     assert done.succeeded_items == 2
     assert done.failed_items == 1
@@ -250,7 +250,7 @@ async def test_run_batch_partial_failure_then_resume(db_session, monkeypatch):
         return {"success": True, "woocommerce_id": 7000, "action": "create"}
 
     monkeypatch.setattr(svc, "push_product_to_woocommerce", _fake_push_fixed)
-    resumed = await svc.resume_batch(db_session, batch_id=done.id, allow_wc_write=True)
+    resumed = await svc.resume_batch(db_session, batch_id=done.id, workspace_id=ws, allow_wc_write=True)
     assert resumed.status == "succeeded"
     assert resumed.succeeded_items == 3
 
@@ -277,7 +277,7 @@ async def test_run_batch_dry_run_does_not_push_wc(db_session, monkeypatch):
 
     monkeypatch.setattr(svc, "push_product_to_woocommerce", _fake_push)
 
-    done = await svc.run_batch(db_session, batch_id=batch.id, dry_run=True)
+    done = await svc.run_batch(db_session, batch_id=batch.id, workspace_id=ws, dry_run=True)
     # P1-2：预演不等于导入成功 → 商品项标记 prepared（非 succeeded），批次保持 running（未终态）。
     assert done.status == "running"
     assert called["n"] == 0
@@ -292,7 +292,7 @@ async def test_run_batch_dry_run_does_not_push_wc(db_session, monkeypatch):
         return {"success": True, "woocommerce_id": 7100, "action": "create"}
 
     monkeypatch.setattr(svc, "push_product_to_woocommerce", _fake_push_real)
-    real = await svc.run_batch(db_session, batch_id=batch.id, allow_wc_write=True)
+    real = await svc.run_batch(db_session, batch_id=batch.id, workspace_id=ws, allow_wc_write=True)
     assert real.status == "succeeded"
     assert real.succeeded_items == 2
 
@@ -319,7 +319,7 @@ async def test_run_batch_nonexistent_batch_raises(db_session):
     from app.services.product_import_batch_service import BatchImportError, run_batch
 
     with pytest.raises(BatchImportError) as e:
-        await run_batch(db_session, batch_id=uuid.uuid4())
+        await run_batch(db_session, batch_id=uuid.uuid4(), workspace_id=uuid.uuid4())
     assert e.value.code == "BATCH_NOT_FOUND"
 
 
@@ -412,14 +412,14 @@ async def test_default_run_does_not_call_wc_push(db_session, monkeypatch):
     monkeypatch.setattr(svc, "push_product_to_woocommerce", _fake_push)
 
     # 默认 run：不传 allow_wc_write → 不写 WC。
-    await svc.run_batch(db_session, batch_id=batch.id)
+    await svc.run_batch(db_session, batch_id=batch.id, workspace_id=ws)
     assert called["n"] == 0
     items = await svc.list_batch_items(db_session, batch_id=batch.id)
     assert all(i.status == "prepared" for i in items)
     assert all(i.wc_product_id is None for i in items)
 
     # 默认 resume：同样不写 WC。
-    await svc.resume_batch(db_session, batch_id=batch.id)
+    await svc.resume_batch(db_session, batch_id=batch.id, workspace_id=ws)
     assert called["n"] == 0
 
 
@@ -447,7 +447,7 @@ async def test_active_product_batch_write_forces_draft_never_publish(db_session,
 
     monkeypatch.setattr(svc, "push_product_to_woocommerce", _fake_push)
 
-    done = await svc.run_batch(db_session, batch_id=batch.id, allow_wc_write=True)
+    done = await svc.run_batch(db_session, batch_id=batch.id, workspace_id=ws, allow_wc_write=True)
     assert done.status == "succeeded"
     assert seen_status["v"] == "draft"  # 即使本地 active，WC status 强制 draft
 
@@ -472,7 +472,7 @@ async def test_prepared_item_recoverable_after_worker_interrupt(db_session, monk
         return {"success": True, "woocommerce_id": 8000, "action": "create"}
 
     monkeypatch.setattr(svc, "push_product_to_woocommerce", _fake_push)
-    resumed = await svc.resume_batch(db_session, batch_id=batch.id, allow_wc_write=True)
+    resumed = await svc.resume_batch(db_session, batch_id=batch.id, workspace_id=ws, allow_wc_write=True)
     assert resumed.status == "succeeded"
     assert resumed.succeeded_items == 1
 
