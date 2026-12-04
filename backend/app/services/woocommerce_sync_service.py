@@ -2,6 +2,7 @@
 WooCommerce 数据同步服务
 从 WooCommerce API 获取订单、产品、客户数据，转换为系统内部格式
 """
+
 from __future__ import annotations
 
 import json
@@ -45,17 +46,9 @@ from app.core.config import get_settings as _get_settings
 
 _wc_settings = _get_settings()
 
-WC_URL = (
-    (_wc_settings.woocommerce_base_url or "")
-    or os.getenv("WOOCOMMERCE_URL", "")
-    or "https://nuotaooutdoor.com"
-)
-WC_CONSUMER_KEY = (_wc_settings.woocommerce_consumer_key or "") or os.getenv(
-    "WOOCOMMERCE_CONSUMER_KEY", ""
-)
-WC_CONSUMER_SECRET = (_wc_settings.woocommerce_consumer_secret or "") or os.getenv(
-    "WOOCOMMERCE_CONSUMER_SECRET", ""
-)
+WC_URL = (_wc_settings.woocommerce_base_url or "") or os.getenv("WOOCOMMERCE_URL", "") or "https://nuotaooutdoor.com"
+WC_CONSUMER_KEY = (_wc_settings.woocommerce_consumer_key or "") or os.getenv("WOOCOMMERCE_CONSUMER_KEY", "")
+WC_CONSUMER_SECRET = (_wc_settings.woocommerce_consumer_secret or "") or os.getenv("WOOCOMMERCE_CONSUMER_SECRET", "")
 
 
 def _ensure_data_dir() -> None:
@@ -213,11 +206,21 @@ def fetch_woocommerce_products(
         return {
             "success": True,
             "products": products,
-            "pagination": {"page": page, "per_page": per_page, "total_pages": total_pages, "total_products": total_products},
+            "pagination": {
+                "page": page,
+                "per_page": per_page,
+                "total_pages": total_pages,
+                "total_products": total_products,
+            },
         }
     except requests.exceptions.RequestException as e:
         logger.error("Failed to fetch WooCommerce products: %s", str(e))
-        return {"success": False, "error": str(e), "products": [], "pagination": {"page": page, "per_page": per_page, "total_pages": 0, "total_products": 0}}
+        return {
+            "success": False,
+            "error": str(e),
+            "products": [],
+            "pagination": {"page": page, "per_page": per_page, "total_pages": 0, "total_products": 0},
+        }
 
 
 def convert_wc_order_to_internal(wc_order: dict[str, Any]) -> dict[str, Any]:
@@ -415,10 +418,10 @@ def get_sync_status() -> dict[str, Any]:
     }
 
 
-
 # --------------------------------------------------------------------------- #
 # 产品同步到数据库
 # --------------------------------------------------------------------------- #
+
 
 def convert_wc_product_to_internal(wc_product: dict[str, Any]) -> dict[str, Any]:
     """将 WooCommerce 产品转换为系统内部格式。
@@ -797,13 +800,11 @@ async def sync_products_to_db(
                         inventory_updated += 1
                 except Exception as inv_err:
                     inventory_failed += 1
-                    logger.warning(
-                        "同步产品库存失败 (sku=%s): %s", data["sku"], inv_err
-                    )
+                    logger.warning("同步产品库存失败 (sku=%s): %s", data["sku"], inv_err)
 
             except Exception as e:
                 failed += 1
-                error_msg = f"产品 ID {wc_product.get('id')}: {str(e)}"
+                error_msg = f"产品 ID {wc_product.get('id')}: {e!s}"
                 logger.error("同步产品失败: %s", error_msg)
                 errors.append(error_msg)
 
@@ -818,8 +819,12 @@ async def sync_products_to_db(
 
     logger.info(
         "WooCommerce 产品同步完成: 新增 %d, 更新 %d, 失败 %d | 库存 新增 %d, 更新 %d, 失败 %d | 状态漂移 %d",
-        imported, updated, failed,
-        inventory_created, inventory_updated, inventory_failed,
+        imported,
+        updated,
+        failed,
+        inventory_created,
+        inventory_updated,
+        inventory_failed,
         status_drift,
     )
 
@@ -837,10 +842,10 @@ async def sync_products_to_db(
     }
 
 
-
 # --------------------------------------------------------------------------- #
 # 订单同步到数据库
 # --------------------------------------------------------------------------- #
+
 
 async def sync_orders_to_db(
     session: AsyncSession,
@@ -1016,9 +1021,7 @@ async def sync_orders_to_db(
                         order_item = OrderItem(
                             workspace_id=workspace_id,
                             order_id=order.id,
-                            external_item_id=(
-                                str(item.get("id")) if item.get("id") is not None else None
-                            ),
+                            external_item_id=(str(item.get("id")) if item.get("id") is not None else None),
                             sku=item.get("sku", ""),
                             name=item.get("name", ""),
                             quantity=int(item.get("quantity", 0)),
@@ -1039,16 +1042,14 @@ async def sync_orders_to_db(
                     existing.discount_total = discount_total
                     existing.tax_total = tax_total
                     existing.total = total
-                    existing.customer_account_id = (
-                        existing.customer_account_id or customer_account_id
-                    )
+                    existing.customer_account_id = existing.customer_account_id or customer_account_id
                     existing.profit_snapshot = meta
                     batch_order_ids.append(existing.id)
                     updated += 1
 
             except Exception as e:
                 failed += 1
-                error_msg = f"订单 ID {wc_order.get('id')}: {str(e)}"
+                error_msg = f"订单 ID {wc_order.get('id')}: {e!s}"
                 logger.error("同步订单失败: %s", error_msg)
                 errors.append(error_msg)
 
@@ -1081,7 +1082,9 @@ async def sync_orders_to_db(
 
     logger.info(
         "WooCommerce 订单同步完成: 新增 %d, 更新 %d, 失败 %d",
-        imported, updated, failed,
+        imported,
+        updated,
+        failed,
     )
 
     return {
@@ -1108,6 +1111,7 @@ async def update_product_listing(product_id: str, updates: dict) -> dict:
         更新结果字典
     """
     import sys as _sys
+
     if "app.core.database" not in _sys.modules:
         from app.core.database import async_session_factory
     else:
@@ -1131,17 +1135,17 @@ async def update_product_listing(product_id: str, updates: dict) -> dict:
         updated_fields = []
         old_values = {}
 
-        if "name" in updates and updates["name"]:
+        if updates.get("name"):
             old_values["name"] = product.name
             product.name = str(updates["name"])[:255]
             updated_fields.append("name")
 
-        if "description" in updates and updates["description"]:
+        if updates.get("description"):
             old_values["description"] = product.description
             product.description = str(updates["description"])[:2000]
             updated_fields.append("description")
 
-        if "tags" in updates and updates["tags"]:
+        if updates.get("tags"):
             old_values["tags"] = product.tags
             if isinstance(updates["tags"], list):
                 product.tags = updates["tags"]
@@ -1149,7 +1153,7 @@ async def update_product_listing(product_id: str, updates: dict) -> dict:
                 product.tags = [str(t) for t in str(updates["tags"]).split(",")]
             updated_fields.append("tags")
 
-        if "attributes" in updates and updates["attributes"]:
+        if updates.get("attributes"):
             old_values["attributes"] = product.attributes
             if isinstance(updates["attributes"], dict):
                 existing = product.attributes or {}
@@ -1160,12 +1164,14 @@ async def update_product_listing(product_id: str, updates: dict) -> dict:
         # 记录更新历史到 meta
         meta = product.meta or {}
         history = meta.get("listing_update_history", [])
-        history.append({
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "updated_fields": updated_fields,
-            "old_values": old_values,
-            "source": "agent_execution",
-        })
+        history.append(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "updated_fields": updated_fields,
+                "old_values": old_values,
+                "source": "agent_execution",
+            }
+        )
         meta["listing_update_history"] = history[-20:]  # 保留最近20条
         product.meta = meta
 
@@ -1192,7 +1198,9 @@ async def update_product_listing(product_id: str, updates: dict) -> dict:
                 wc_url = f"{WC_URL}/wp-json/wc/v3/products/{wc_id}"
                 logger.info("同步产品到 WooCommerce: PUT %s, fields=%s", wc_url, list(wc_payload.keys()))
 
-                put_resp = requests.put(wc_url, auth=_get_wc_auth(), headers=_get_wc_headers(), json=wc_payload, timeout=30)
+                put_resp = requests.put(
+                    wc_url, auth=_get_wc_auth(), headers=_get_wc_headers(), json=wc_payload, timeout=30
+                )
                 put_resp.raise_for_status()
 
                 # 回读验证：GET /products/{id}，确认字段真的变了
@@ -1221,10 +1229,10 @@ async def update_product_listing(product_id: str, updates: dict) -> dict:
                 wc_error = f"WooCommerce API HTTP错误: {e.response.status_code} - {e.response.text[:200]}"
                 logger.error("WooCommerce 产品同步失败(HTTP): %s", wc_error)
             except requests.exceptions.RequestException as e:
-                wc_error = f"WooCommerce API 请求异常: {str(e)}"
+                wc_error = f"WooCommerce API 请求异常: {e!s}"
                 logger.error("WooCommerce 产品同步失败(请求异常): %s", wc_error)
             except Exception as e:
-                wc_error = f"WooCommerce 同步未知错误: {type(e).__name__}: {str(e)}"
+                wc_error = f"WooCommerce 同步未知错误: {type(e).__name__}: {e!s}"
                 logger.exception("WooCommerce 产品同步异常")
         elif not wc_id:
             wc_error = "产品未关联 WooCommerce ID（meta.woocommerce_id 为空），仅更新了本地数据库"
@@ -1249,12 +1257,17 @@ async def update_product_listing(product_id: str, updates: dict) -> dict:
         return result
 
 
-
 # ============================================================================ #
 # 推送到 WooCommerce（Nuotao AI OS → WooCommerce）
 # ============================================================================ #
 
-async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
+
+async def push_product_to_woocommerce(
+    product_id: str,
+    db_session=None,
+    *,
+    force_status: str | None = None,
+) -> dict:
     """将单个产品推送到 WooCommerce（创建或更新）。
 
     如果产品已有 woocommerce_id，则执行更新（PUT）；
@@ -1263,11 +1276,19 @@ async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
     Args:
         product_id: 本地产品 ID
         db_session: 可选的数据库会话（用于复用连接）
+        force_status: 可选，强制写入 WC 的 status（如 "draft"）。
+            - None（默认）：保持历史行为，按 ``product.status`` 映射
+              （active→publish，否则 draft）。现有调用方（单商品上架管线等）不受影响。
+            - "draft"：**强制 draft**，绝不 publish。批次导入编排路径（
+              ``product_import_batch_service``）必须传 "draft"，
+              以满足 ChatGPT R63-REMEDIATION P0-1：批次路径不得根据
+              Product.status 自动 Publish。
 
     Returns:
         推送结果字典，包含 success、woocommerce_id、action、error 等字段
     """
     import sys as _sys
+
     if "app.core.database" not in _sys.modules:
         from app.core.database import async_session_factory
     else:
@@ -1293,13 +1314,7 @@ async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
             from sqlalchemy import select as _select
 
             product = (
-                (
-                    await session.execute(
-                        _select(Product)
-                        .where(Product.id == UUID(str(product_id)))
-                        .with_for_update()
-                    )
-                )
+                (await session.execute(_select(Product).where(Product.id == UUID(str(product_id))).with_for_update()))
                 .scalars()
                 .first()
             )
@@ -1317,16 +1332,12 @@ async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
             resolve_wc_product_id,
         )
 
-        wc_id, adopted = resolve_wc_product_id(
-            product, auth=_get_wc_auth(), headers=_get_wc_headers()
-        )
+        wc_id, adopted = resolve_wc_product_id(product, auth=_get_wc_auth(), headers=_get_wc_headers())
         wc_id_was_local = bool(wc_id) and not adopted
 
         target_language = target_language_for_market(product.target_market)
         localization = get_approved_localization(product.meta, target_language)
-        localized_title, localized_description, localized_short, bullets = localization_values(
-            localization
-        )
+        localized_title, localized_description, localized_short, bullets = localization_values(localization)
         source_text = f"{product.name}\n{product.description or ''}"
         has_cjk = any("\u3400" <= char <= "\u9fff" for char in source_text)
         if not localization and has_cjk:
@@ -1334,19 +1345,24 @@ async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
                 "success": False,
                 "product_id": str(product.id),
                 "action": "blocked",
-                "error": (
-                    f"缺少已审核的 {target_language} 商品文案，禁止将中文商品直接推送到 WooCommerce"
-                ),
+                "error": (f"缺少已审核的 {target_language} 商品文案，禁止将中文商品直接推送到 WooCommerce"),
             }
 
         # 构建 WooCommerce 产品数据；目标市场文案优先于来源语言字段。
         title = localized_title or product.name
         description = localized_description or product.description or ""
         short_description = localized_short or (description[:200] if description else "")
+        # status 解析：force_status 优先（批次导入路径强制 "draft"，绝不自动 publish）；
+        # 否则保持历史行为（active→publish，否则 draft）。
+        wc_status = (
+            force_status
+            if force_status is not None
+            else ("publish" if product.status == "active" else "draft")
+        )
         wc_product = {
             "name": title,
             "sku": product.sku,
-            "status": "publish" if product.status == "active" else "draft",
+            "status": wc_status,
             "description": description,
             "short_description": short_description,
         }
@@ -1370,25 +1386,15 @@ async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
         from app.services.pricing_policy import evaluate_price
 
         _meta = product.meta if isinstance(product.meta, dict) else {}
-        _purchase = (
-            _meta.get("purchase_cost_cny")
-            or _meta.get("purchase_cost")
-            or _meta.get("cost_price")
-        )
-        _currency = (
-            "CNY" if _meta.get("purchase_cost_cny")
-            else str(_meta.get("purchase_cost_currency") or "USD")
-        )
-        _effective_price = (
-            wc_product.get("sale_price")
-            or wc_product.get("regular_price")
-            or wc_product.get("price")
-        )
+        _purchase = _meta.get("purchase_cost_cny") or _meta.get("purchase_cost") or _meta.get("cost_price")
+        _currency = "CNY" if _meta.get("purchase_cost_cny") else str(_meta.get("purchase_cost_currency") or "USD")
+        _effective_price = wc_product.get("sale_price") or wc_product.get("regular_price") or wc_product.get("price")
         _cost_row = None
         if _effective_price and _purchase:
             try:
-                from app.models.product import ProductCost
                 from sqlalchemy import select as _sel_cost
+
+                from app.models.product import ProductCost
 
                 _cost_row = (
                     await session.execute(
@@ -1402,18 +1408,17 @@ async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
                     )
                 ).scalar_one_or_none()
             except Exception as exc:  # cost table/column drift -> fall back to estimate
-                logger.warning("push margin guard: cost row load failed for %s: %s",
-                               product.sku, exc)
+                logger.warning("push margin guard: cost row load failed for %s: %s", product.sku, exc)
                 _cost_row = None
 
             _verdict = evaluate_price(
-                _effective_price, _purchase,
-                purchase_currency=_currency, cost_row=_cost_row,
+                _effective_price,
+                _purchase,
+                purchase_currency=_currency,
+                cost_row=_cost_row,
             )
             if _verdict["verdict"] == "negative":
-                logger.warning(
-                    "PRICE-002 blocked push sku=%s: %s", product.sku, _verdict["message"]
-                )
+                logger.warning("PRICE-002 blocked push sku=%s: %s", product.sku, _verdict["message"])
                 return {
                     "success": False,
                     "product_id": str(product.id),
@@ -1424,7 +1429,8 @@ async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
             if _verdict["verdict"] == "below_target":
                 logger.warning(
                     "PRICE-002 below-target margin sku=%s: %s",
-                    product.sku, _verdict["message"],
+                    product.sku,
+                    _verdict["message"],
                 )
 
         # 添加标签
@@ -1439,11 +1445,7 @@ async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
             wc_product["attributes"] = [
                 {
                     "name": str(name),
-                    "options": (
-                        [str(item) for item in value]
-                        if isinstance(value, list)
-                        else [str(value)]
-                    ),
+                    "options": ([str(item) for item in value] if isinstance(value, list) else [str(value)]),
                     "visible": True,
                 }
                 for name, value in product.attributes.items()
@@ -1537,7 +1539,7 @@ async def push_product_to_woocommerce(product_id: str, db_session=None) -> dict:
                 "action": action,
                 "product_id": str(product.id),
                 "sku": product.sku,
-                "error": f"WooCommerce API 调用失败: {str(e)}",
+                "error": f"WooCommerce API 调用失败: {e!s}",
             }
 
     finally:

@@ -23,11 +23,12 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from app.core.config import get_settings
 from app.core.tracing import new_trace_id
-from app.models.agent_runtime import AgentRegistry, AgentTask
+from app.models.agent_runtime import AgentExecution, AgentRegistry, AgentTask
 from app.services import (
     agent_budget,
     agent_policies,
@@ -38,6 +39,10 @@ from app.services import (
     task_queue,
 )
 from app.worker.executor import ExecutionResult, llm_executor
+from app.worker.product_batch_executor import (
+    BATCH_TASK_KIND,
+    run_batch_import_task,
+)
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -120,7 +125,7 @@ async def _handle_failure(
     *,
     workspace_id: UUID,
     task: AgentTask,
-    agent: AgentRegistry,
+    agent: AgentRegistry | None,
     policy: Any,
     execution: Any,
     attempt: int,
@@ -334,6 +339,22 @@ async def process_message(
             await backend.ack(stream, group, message.message_id)
             return "skipped"
 
+        # ChatGPT R63-REMEDIATION P1-1：商品批次导入是普通后台作业（非 LLM Agent），
+        # 走专用 executor 分支，复用同一队列 / 幂等 DB guard / 重试引擎 / 审计事件，
+        # 但**不经过** agent budget/LLM policy 路径（上面 task.status guard 已保证
+        # 幂等：非 pending 任务直接跳过，故同一批次不被并发 run）。
+        if (task.input or {}).get("kind") == BATCH_TASK_KIND:
+            return await _run_batch_import(
+                backend=backend,
+                session=session,
+                workspace_id=workspace_id,
+                task=task,
+                attempt=attempt,
+                worker_id=worker_id,
+                trace_id=trace_id,
+                message_id=message.message_id,
+            )
+
         agent = await session.get(AgentRegistry, task.agent_id) if task.agent_id else None
         if agent is None or agent.workspace_id != workspace_id or agent.status != "active":
             task.status = "failed"
@@ -417,6 +438,156 @@ async def process_message(
         finally:
             if gate is not None:
                 gate.release(str(agent.id))
+
+
+async def _run_batch_import(
+    *,
+    backend: task_queue.TaskQueueBackend,
+    session: Any,
+    workspace_id: UUID,
+    task: AgentTask,
+    attempt: int,
+    worker_id: str,
+    trace_id: str,
+    message_id: str,
+) -> str:
+    """Run one product-batch-import task attempt (non-LLM executor branch).
+
+    Reuses the agent-runtime audit infra (``agent_task_attempts`` rows, an
+    ``agent_executions`` audit row, ``event_log`` events, retry/dead-letter
+    policy) so a batch job is audited exactly like an agent run — without
+    routing through the LLM budget/policy path. The task row stays the source
+    of truth; ``run_batch`` keeps per-product state (idempotent re-runs).
+    """
+    settings = get_settings()
+    stream = task_queue.task_stream()
+    group = settings.task_queue_group
+    started = datetime.now(UTC)
+
+    await retry_engine.record_attempt(
+        session,
+        workspace_id=workspace_id,
+        task_id=task.id,
+        attempt_number=attempt,
+        status=retry_engine.ATTEMPT_RUNNING,
+        worker_id=worker_id,
+        trace_id=trace_id,
+    )
+    task.status = "running"
+    task.started_at = started
+    await session.flush()
+
+    # Execution audit row (agent_id nullable -> None for a non-agent batch job).
+    execution = AgentExecution(
+        workspace_id=workspace_id,
+        agent_id=None,
+        task_id=task.id,
+        business_scope=task.business_scope,
+        context_snapshot={"kind": BATCH_TASK_KIND, "worker_id": worker_id},
+        input=task.input,
+        status="running",
+        started_at=started,
+        worker_id=worker_id,
+        attempt_number=attempt,
+        trace_id=trace_id,
+    )
+    session.add(execution)
+    await session.flush()
+    batch_id = (task.input or {}).get("batch_id")
+    await _emit(
+        session,
+        workspace_id=workspace_id,
+        event_type="product_import_batch.task_attempt_started",
+        entity_type="agent_task",
+        entity_id=str(task.id),
+        payload={"attempt": attempt, "execution_id": str(execution.id), "batch_id": batch_id},
+        trace_id=trace_id,
+    )
+
+    try:
+        result = await run_batch_import_task(
+            session,
+            workspace_id=workspace_id,
+            task_input=task.input,
+            trace_id=trace_id,
+        )
+    except Exception as exc:
+        error_type = retry_engine.classify_error(exc)
+        logger.warning(
+            "product batch import failed (batch=%s, error=%s, trace=%s): %s",
+            batch_id,
+            error_type,
+            trace_id,
+            exc,
+        )
+        # Reuse the agent retry/dead-letter machinery: agent=None (no LLM agent),
+        # policy=default standard retry policy (drives should_retry/backoff).
+        retry_policy = await agent_policies.get_retry_policy(
+            session, workspace_id=workspace_id, trace_id=trace_id
+        )
+        outcome = await _handle_failure(
+            session=session,
+            backend=backend,
+            workspace_id=workspace_id,
+            task=task,
+            agent=None,
+            policy=retry_policy,
+            execution=execution,
+            attempt=attempt,
+            error_type=error_type,
+            error_message=str(exc)[:900],
+            worker_id=worker_id,
+            trace_id=trace_id,
+            message_id=message_id,
+        )
+        # 提交失败审计/重试状态（_handle_failure 只 flush 且已 ack，session 关闭前补提交）。
+        await session.commit()
+        return outcome
+
+    latency_ms = int((datetime.now(UTC) - started).total_seconds() * 1000)
+    await agent_runtime.complete_execution(
+        session,
+        workspace_id=workspace_id,
+        execution_id=execution.id,
+        output=result,
+        provider="worker",
+        model="product_batch_executor",
+        tokens={},
+        cost=Decimal("0"),
+        latency_ms=latency_ms,
+        trace_id=trace_id,
+    )
+    await retry_engine.record_attempt(
+        session,
+        workspace_id=workspace_id,
+        task_id=task.id,
+        attempt_number=attempt,
+        status=retry_engine.ATTEMPT_SUCCEEDED,
+        execution_id=execution.id,
+        latency_ms=latency_ms,
+        worker_id=worker_id,
+        trace_id=trace_id,
+    )
+    await _emit(
+        session,
+        workspace_id=workspace_id,
+        event_type="product_import_batch.task_attempt_succeeded",
+        entity_type="agent_task",
+        entity_id=str(task.id),
+        payload={
+            "attempt": attempt,
+            "execution_id": str(execution.id),
+            "batch_id": result.get("batch_id"),
+            "batch_status": result.get("batch_status"),
+        },
+        trace_id=trace_id,
+    )
+    # 提交：run_batch 内部已 commit 批次/商品项，但其后发生的"任务/执行完成 + 成功
+    # attempt + 事件"必须在此显式 commit 才能持久化（process_message 的 session 不会
+    # 自动 commit；与 agent 路径"由 executor 提交"的契约一致，这里 executor 之外补齐）。
+    await session.commit()
+    await backend.ack(stream, group, message_id)
+    return "completed"
 
 
 async def _run_attempt(

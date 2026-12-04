@@ -4,9 +4,7 @@ from fastapi import APIRouter
 
 from app.api.v1.endpoints import (
     activity_planner,
-    product_workbench,
     agent_analysis,
-    ai_capability,
     agent_operations,
     agent_platform,
     agent_runtime,
@@ -14,6 +12,7 @@ from app.api.v1.endpoints import (
     agent_suggestions,
     agents,
     agents_generic,
+    ai_capability,
     alerts,
     analytics,
     auth,
@@ -28,17 +27,15 @@ from app.api.v1.endpoints import (
     b2b_showcase,
     cache,
     calibration,
-    consolidation,
     connectors,
+    consolidation,
+    content_generation,
+    content_marketing,
     cost_model,
     creative,
     currency,
-    customer_data,
-    growth_memory,
-    settlements,
-    content_generation,
-    content_marketing,
     customer,
+    customer_data,
     customer_learning,
     customer_service,
     dashboard,
@@ -47,8 +44,9 @@ from app.api.v1.endpoints import (
     edm_automation,
     emails,
     events,
-    fulfillment,
     feishu,
+    fulfillment,
+    growth_memory,
     health,
     i18n_tax,
     identity,
@@ -59,39 +57,42 @@ from app.api.v1.endpoints import (
     listing_jobs,
     llm_gateway,
     logistics,
-    main_image,
-    m6_extras,
     m5_m6,
+    m6_extras,
+    main_image,
     marketing,
     marketing_learning,
+    newton_agent,
     notifications,
     nuotao_selection,
-    newton_agent,
     operation_logs,
     orders,
     overseas_warehouse,
     p3,
+    procurement_workbench,
+    product_analysis,
+    product_import_batches,
     product_intelligence,
     product_listing,
-    products,
-    product_analysis,
     product_pipeline,
+    product_workbench,
+    products,
     prompts,
-    procurement_workbench,
     purchase_automation,
     refunds,
     rules,
     scraping,
     selection,
     seo,
+    settlements,
     sourcing,
     sourcing_enhanced,
     supply_chain,
     supply_chain_learning,
     system_settings,
+    wc_clickback,
     webhooks,
     webhooks_generic,
-    wc_clickback,
     weekly_report,
     woocommerce_sync,
 )
@@ -107,9 +108,8 @@ api_router.include_router(rules.router)
 # products.router so POST /products/{id}/push-woocommerce is served by the
 # gated endpoint; all other products.py routes stay intact.
 import importlib as _listing_gate_il
-api_router.include_router(
-    _listing_gate_il.import_module('app.api.v1.endpoints.listing_publish').router
-)
+
+api_router.include_router(_listing_gate_il.import_module("app.api.v1.endpoints.listing_publish").router)
 api_router.include_router(product_workbench.router)
 # Product intelligence must be registered BEFORE products.router: products.py
 # exposes GET /products/{product_id}, which would otherwise shadow the literal
@@ -137,6 +137,7 @@ api_router.include_router(product_intelligence.decision_router)
 api_router.include_router(product_intelligence.candidate_router)
 api_router.include_router(product_listing.router)
 api_router.include_router(listing_jobs.router)
+api_router.include_router(product_import_batches.router)
 api_router.include_router(scraping.router)
 api_router.include_router(selection.router)
 api_router.include_router(nuotao_selection.router)
