@@ -17,7 +17,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import async_session_factory, get_db
+from app.core.database import get_db
 from app.services import agent_suggestion_service
 from app.services.execution_router import execute_suggestion
 
@@ -97,6 +97,10 @@ def _build_updated_card(
 async def _execute_suggestion_async(suggestion_id: int) -> None:
     """异步执行单条建议（批准后立即执行，不阻塞回调响应）。"""
     try:
+        # E-16.2 (方案 A): 延迟获取 session factory，避免模块导入期创建引擎。
+        # 本函数由 asyncio.create_task 在回调处理时启动（运行时），非导入期执行；
+        # 模块顶部改为只导入 get_db（FastAPI Depends 注入），不触发 database.__getattr__。
+        from app.core.database import async_session_factory
         async with async_session_factory() as session:
             result = await execute_suggestion(session, suggestion_id)
             await session.commit()

@@ -37,6 +37,11 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.image_wc_pipeline import format_pipeline_report, upload_images_to_wc
+from app.services.llm_gateway import (
+    LLMRequest,
+    complete as llm_complete,
+)
 from app.services.main_image_service import (
     run_complete_workflow as run_main_image_workflow,
 )
@@ -44,23 +49,19 @@ from app.services.product_analysis_service import (
     analyze_and_generate_report,
 )
 from app.services.product_listing_service import (
+    REQUIRED_DETAIL_IMAGES,
+    REQUIRED_MAIN_IMAGES,
     check_image_gate,
     is_restricted,
     list_to_woocommerce,
     map_category_to_wc,
-    REQUIRED_MAIN_IMAGES,
-    REQUIRED_DETAIL_IMAGES,
 )
-from app.services.product_content_service import normalize_image_urls
 from app.services.product_readiness_gate import check_readiness, format_readiness_report
 from app.services.prompt_generator_service import generate_full_prompt
-from app.services.image_wc_pipeline import upload_images_to_wc, format_pipeline_report
 from app.services.vision_image_quality_checker import (
-    QualityResult,
     check_image_quality,
     format_quality_report,
 )
-from app.services.llm_gateway import LLMRequest, complete as llm_complete
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,11 @@ PIPELINE_STATUS = {
 PIPELINE_STEPS = [
     {"id": "input", "name": "商品信息输入", "description": "从牛顿选品结果导入或手动输入商品信息"},
     {"id": "analysis", "name": "AI产品分析", "description": "10字段AI识别 + 17字段产品信息报告"},
-    {"id": "readiness", "name": "数据就绪门禁", "description": "SOP Step 1.5: 检查重量/尺寸/材质/充电口等上架关键字段完整性"},
+    {
+        "id": "readiness",
+        "name": "数据就绪门禁",
+        "description": "SOP Step 1.5: 检查重量/尺寸/材质/充电口等上架关键字段完整性",
+    },
     {"id": "main_image", "name": "主图生产", "description": "3套主图方向 + 短文案 + 10个变体"},
     {"id": "prompt", "name": "生图Prompt生成", "description": "主图Prompt + 详情页Prompt"},
     {"id": "listing_data", "name": "上架数据生成", "description": "名称/描述/价格/SKU/分类/标签"},
@@ -135,9 +140,7 @@ def _safe_get_list(data: dict[str, Any], key: str, default: list[str] | None = N
     return [str(value)] if value else (default or [])
 
 
-def _generate_sku(
-    product_name: str, category: str = "", offer_id: str | None = None
-) -> str:
+def _generate_sku(product_name: str, category: str = "", offer_id: str | None = None) -> str:
     """生成纯 ASCII 的 SKU（跨境渠道要求：无中文、无空格、无空段）。
 
     规则：
@@ -203,9 +206,7 @@ def _dedupe_real_image_urls(raw: Any) -> list[str]:
         if isinstance(item, str):
             text = item.strip()
         elif isinstance(item, dict):
-            text = str(
-                item.get("src") or item.get("url") or item.get("image_url") or ""
-            ).strip()
+            text = str(item.get("src") or item.get("url") or item.get("image_url") or "").strip()
         else:
             continue
         if not text.startswith(("http://", "https://")):
@@ -272,7 +273,12 @@ def _generate_listing_data(
     # 同样优先使用英文源描述，避免中文描述被 V3.0 闸门拦截。
     product_description = _safe_get(product_report, "product_description", "")
     source_description = _safe_get(product_info, "description", "")
-    if product_description and _has_cjk(product_description) and source_description and not _has_cjk(source_description):
+    if (
+        product_description
+        and _has_cjk(product_description)
+        and source_description
+        and not _has_cjk(source_description)
+    ):
         product_description = source_description
     elif not product_description:
         # 从卖点和功能拼接描述
@@ -305,25 +311,25 @@ def _generate_listing_data(
             return fallback
         return value
 
-    PRICE_MARKUP_MULTIPLIER = _safe_float(
-        _safe_get(product_info, "price_markup", "6.0"), 6.0, "price_markup"
-    )
-    USD_CNY_RATE = _safe_float(
-        _safe_get(product_info, "usd_cny_rate", "7.2"), 7.2, "usd_cny_rate"
-    )
+    PRICE_MARKUP_MULTIPLIER = _safe_float(_safe_get(product_info, "price_markup", "6.0"), 6.0, "price_markup")
+    USD_CNY_RATE = _safe_float(_safe_get(product_info, "usd_cny_rate", "7.2"), 7.2, "usd_cny_rate")
 
     price_str = _safe_get(product_info, "price", "")
     regular_price = ""
     try:
         import re
-        price_match = re.search(r'[\d.]+', price_str)
+
+        price_match = re.search(r"[\d.]+", price_str)
         if price_match:
             source_price_cny = float(price_match.group())
             # CNY → USD，再乘以定价倍数
             regular_price = f"{source_price_cny / USD_CNY_RATE * PRICE_MARKUP_MULTIPLIER:.2f}"
             logger.info(
                 "Price calculated: CNY %.2f / %.2f * %.1f = USD %s",
-                source_price_cny, USD_CNY_RATE, PRICE_MARKUP_MULTIPLIER, regular_price,
+                source_price_cny,
+                USD_CNY_RATE,
+                PRICE_MARKUP_MULTIPLIER,
+                regular_price,
             )
     except Exception:
         pass
@@ -371,24 +377,21 @@ def _generate_listing_data(
     # AI 生成的电商级主图被挤到后面。现在 AI 生成图优先，1688 原图作为补充
     # 细节图，审批图兜底。跨来源全局去重保持。
     approved_images = _collect_approved_media_urls(product_info)
-    all_1688_images = [
-        {"src": url}
-        for url in _dedupe_real_image_urls(product_info.get("images"))
-    ]
+    all_1688_images = [{"src": url} for url in _dedupe_real_image_urls(product_info.get("images"))]
 
     # BUG #5 fix: 合并 AI 生成图片。跨来源全局去重 —— 同一 URL 出现在
     # 1688 原图与生成结果中时只保留首次出现，避免 WC 重复图片与虚增计数。
     generated_images: list[dict[str, str]] = []
     if isinstance(main_image_result, dict):
-        generated_images = [
-            {"src": url}
-            for url in _dedupe_real_image_urls(main_image_result.get("generated_images"))
-        ]
+        generated_images = [{"src": url} for url in _dedupe_real_image_urls(main_image_result.get("generated_images"))]
 
     # 优先级：AI 生成图 > 1688 原图 > 审批图
     all_images = []
     seen_urls: set[str] = set()
-    for image in [*generated_images, *all_1688_images, ]:
+    for image in [
+        *generated_images,
+        *all_1688_images,
+    ]:
         if image["src"] in seen_urls:
             continue
         seen_urls.add(image["src"])
@@ -405,8 +408,10 @@ def _generate_listing_data(
 
     logger.info(
         "Listing: %d generated + %d 1688 + %d approved = %d total (generated first)",
-        len(generated_images), len(all_1688_images),
-        len(approved_images), len(all_images),
+        len(generated_images),
+        len(all_1688_images),
+        len(approved_images),
+        len(all_images),
     )
 
     # 检查是否有 SKU 变体（用于 WooCommerce 变量产品）
@@ -433,11 +438,7 @@ def _generate_listing_data(
             # 变体必须有属性值，否则 WooCommerce 直接拒绝该变体
             # （product_invalid_variation_attribute）。1688 偶有个别变体名缺失，
             # 依次用 SKU、序号兜底，保证每个变体都可用且互不重复。
-            var_name = (
-                str(var.get("name") or "").strip()
-                or var_sku
-                or f"Option {idx + 1}"
-            )
+            var_name = str(var.get("name") or "").strip() or var_sku or f"Option {idx + 1}"
             wc_variations.append(
                 {
                     "sku": var_sku or f"{sku}-{idx + 1}",
@@ -475,6 +476,10 @@ def _generate_listing_data(
             # D8-F(C5): 透传来源标记供 V3.0 闸门 unauthentic_source 判定，防 fallback 上架
             "data_source": _safe_get(product_info, "data_source", ""),
             "is_authentic": _safe_get(product_info, "is_authentic", None),
+            # F-2(DEF-1): 透传 candidate_status 供 V3.0 闸门 unapproved_candidate 判定。
+            # 权威来源是 Product.candidate_status。fail-closed: 缺失/None 不默认 approved，
+            # 交由 Gate 端按既有规则处理 (不触发 candidate 检查)，绝不伪造审批状态。
+            "candidate_status": _safe_get(product_info, "candidate_status", None),
             # G3 (2026-10-12): 显式给出可变属性轴，交由上架层直接使用。
             # 英文店铺不允许出现中文属性名；选项顺序即前台展示顺序，故去重且保序。
             "attributes": [
@@ -483,18 +488,17 @@ def _generate_listing_data(
                     "position": 0,
                     "visible": True,
                     "variation": True,
-                    "options": list(
-                        dict.fromkeys(
-                            v["name"] for v in wc_variations if v.get("name")
-                        )
-                    ),
+                    "options": list(dict.fromkeys(v["name"] for v in wc_variations if v.get("name"))),
                 }
             ],
             "variations": wc_variations,  # 所有 SKU 变体（美元价）
             "meta_data": [
                 {"key": "source", "value": "1688"},
                 {"key": "source_price", "value": price_str},
-                {"key": "pricing_formula", "value": f"CNY {price_str} / {USD_CNY_RATE} × {PRICE_MARKUP_MULTIPLIER}" if price_str else ""},
+                {
+                    "key": "pricing_formula",
+                    "value": f"CNY {price_str} / {USD_CNY_RATE} × {PRICE_MARKUP_MULTIPLIER}" if price_str else "",
+                },
                 {"key": "pipeline_id", "value": str(uuid.uuid4())},
                 {"key": "variation_count", "value": str(len(wc_variations))},
             ],
@@ -516,17 +520,23 @@ def _generate_listing_data(
             # D8-F(C5): 透传来源标记供 V3.0 闸门 unauthentic_source 判定
             "data_source": _safe_get(product_info, "data_source", ""),
             "is_authentic": _safe_get(product_info, "is_authentic", None),
+            # F-2(DEF-1): 透传 candidate_status 供 V3.0 闸门 unapproved_candidate 判定。
+            # fail-closed: 缺失/None 不默认 approved，交由 Gate 端按既有规则处理。
+            "candidate_status": _safe_get(product_info, "candidate_status", None),
             "main_images": main_images,
             "detail_images": detail_images,
             "meta_data": [
                 {"key": "source", "value": "1688"},
                 {"key": "source_price", "value": price_str},
-                {"key": "pricing_formula", "value": f"CNY {price_str} / {USD_CNY_RATE} × {PRICE_MARKUP_MULTIPLIER} = USD {regular_price}" if regular_price else ""},
+                {
+                    "key": "pricing_formula",
+                    "value": f"CNY {price_str} / {USD_CNY_RATE} × {PRICE_MARKUP_MULTIPLIER} = USD {regular_price}"
+                    if regular_price
+                    else "",
+                },
                 {"key": "pipeline_id", "value": str(uuid.uuid4())},
             ],
         }
-
-
 
 
 # 目标市场默认美国——上架 WooCommerce 的商品文案必须为英文。
@@ -536,7 +546,7 @@ def _has_cjk(text: str) -> bool:
     """粗判文本是否含中文字符。"""
     if not text:
         return False
-    return any('\u4e00' <= ch <= '\u9fff' for ch in text)
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
 async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[str, Any]:
@@ -553,15 +563,17 @@ async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[s
         tags = [t.get("name", "") for t in listing_data.get("tags", []) if isinstance(t, dict)]
         # 变体名（规格选项）：数组顺序必须与 variations 严格对齐
         variations = listing_data.get("variations") or []
-        variation_names = [
-            str(v.get("name") or "") for v in variations if isinstance(v, dict)
-        ]
+        variation_names = [str(v.get("name") or "") for v in variations if isinstance(v, dict)]
         needs_variation_localization = any(_has_cjk(n) for n in variation_names)
 
         # 不需要本地化就跳过
-        if not (_has_cjk(name) or _has_cjk(short_desc) or _has_cjk(long_desc)
-                 or any(_has_cjk(t) for t in tags)
-                 or needs_variation_localization):
+        if not (
+            _has_cjk(name)
+            or _has_cjk(short_desc)
+            or _has_cjk(long_desc)
+            or any(_has_cjk(t) for t in tags)
+            or needs_variation_localization
+        ):
             listing_data.setdefault("_localization", {"status": "skipped", "reason": "no CJK content"})
             return listing_data
 
@@ -590,7 +602,7 @@ async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[s
             from app.core.config import settings as _app_settings
 
             house_brand = (_app_settings.house_brand or "").strip()
-        except Exception:  # noqa: BLE001 — 配置读取失败不应拖垮本地化
+        except Exception:
             house_brand = ""
 
         if house_brand:
@@ -615,9 +627,7 @@ async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[s
             "American English. Keep model numbers as-is. "
             + brand_rule
             + "Do NOT add marketing fluff not supported by the source. "
-            "Return ONLY a JSON object with keys: "
-            + ", ".join(keys)
-            + ".\n\n"
+            "Return ONLY a JSON object with keys: " + ", ".join(keys) + ".\n\n"
             f"SOURCE_NAME: {name}\n"
             f"SOURCE_SHORT: {short_desc}\n"
             f"SOURCE_LONG: {long_desc}\n"
@@ -625,6 +635,7 @@ async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[s
         )
         if needs_variation_localization:
             import json as _json_src
+
             prompt += f"SOURCE_VARIANTS: {_json_src.dumps(variation_names, ensure_ascii=False)}\n"
 
         resp = await llm_complete(
@@ -637,6 +648,7 @@ async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[s
             ),
         )
         import json as _json
+
         localized = _json.loads(resp.content)
 
         if isinstance(localized, dict):
@@ -650,18 +662,18 @@ async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[s
             if _has_cjk(localized_name):
                 logger.warning("Localized name still contains CJK: %s", localized_name)
                 # 尝试移除中文，只保留 ASCII 字符
-                localized_name = re.sub(r'[\u4e00-\u9fff]+', '', localized_name).strip()
+                localized_name = re.sub(r"[\u4e00-\u9fff]+", "", localized_name).strip()
                 # 如果移除后为空，使用原始名称的 ASCII 部分
                 if not localized_name:
-                    localized_name = re.sub(r'[^A-Za-z0-9\s\-]', '', name).strip()[:120]
+                    localized_name = re.sub(r"[^A-Za-z0-9\s\-]", "", name).strip()[:120]
 
             if _has_cjk(localized_short):
                 logger.warning("Localized short_description still contains CJK")
-                localized_short = re.sub(r'[\u4e00-\u9fff]+', '', localized_short).strip()
+                localized_short = re.sub(r"[\u4e00-\u9fff]+", "", localized_short).strip()
 
             if _has_cjk(localized_long):
                 logger.warning("Localized description still contains CJK")
-                localized_long = re.sub(r'[\u4e00-\u9fff]+', '', localized_long).strip()
+                localized_long = re.sub(r"[\u4e00-\u9fff]+", "", localized_long).strip()
 
             if isinstance(localized_tags, list) and localized_tags:
                 # 过滤掉包含中文的标签
@@ -689,13 +701,11 @@ async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[s
                     else:
                         old_sku = str(listing_data.get("sku") or "")
                         ts_match = re.search(r"(\d{6,})$", old_sku)
-                        new_sku = _generate_sku(
-                            listing_data["name"], listing_data.get("categories_label", "")
-                        )
+                        new_sku = _generate_sku(listing_data["name"], listing_data.get("categories_label", ""))
                         if ts_match:
                             new_sku = re.sub(r"\d{6,}$", ts_match.group(1), new_sku)
                         listing_data["sku"] = new_sku
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
 
             if localized_short:
@@ -717,19 +727,22 @@ async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[s
                             continue
                         new_label = str(localized_variants[i] or "").strip()
                         if _has_cjk(new_label):
-                            new_label = re.sub(r'[\u4e00-\u9fff]+', '', new_label).strip()
+                            new_label = re.sub(r"[\u4e00-\u9fff]+", "", new_label).strip()
                         if new_label:
                             var["name"] = new_label[:80]
                             applied += 1
                     logger.info(
                         "Localized %d/%d variation labels for %s",
-                        applied, len(variation_names), localized_name or name,
+                        applied,
+                        len(variation_names),
+                        localized_name or name,
                     )
                 else:
                     logger.warning(
                         "variation_names length mismatch (%d returned vs %d source); "
                         "keeping source labels to avoid price/spec mismatch",
-                        len(localized_variants), len(variation_names),
+                        len(localized_variants),
+                        len(variation_names),
                     )
             elif needs_variation_localization:
                 logger.warning("Localization response missing variation_names; labels stay CJK")
@@ -750,14 +763,17 @@ async def _english_localize_listing_data(listing_data: dict[str, Any]) -> dict[s
                     )
                 )
 
-            listing_data.setdefault("_localization", {
-                "status": "localized",
-                "provider": resp.provider,
-                "model": resp.model,
-            })
+            listing_data.setdefault(
+                "_localization",
+                {
+                    "status": "localized",
+                    "provider": resp.provider,
+                    "model": resp.model,
+                },
+            )
         else:
             listing_data.setdefault("_localization", {"status": "degraded", "reason": "LLM returned non-object"})
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         logger.warning("English localization failed, keeping source text: %s", e)
         listing_data.setdefault("_localization", {"status": "failed", "reason": str(e)[:300]})
     return listing_data
@@ -811,7 +827,7 @@ def localize_main_image_prompts(main_image_data: dict[str, Any], english_name: s
                 p["background"] = bg_en
         if main_image_data.get("product_name"):
             main_image_data["product_name"] = english_name
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         logger.warning("Localize main image prompts failed (non-blocking): %s", e)
     return main_image_data
 
@@ -835,9 +851,7 @@ def evaluate_v3_gate(evaluation: dict[str, Any]) -> dict[str, Any]:
     if failed:
         verdict = GATE_BLOCKED
         reason = f"触发一票否决：{'、'.join(failed)}"
-    elif grade == "reject" and (
-        coverage_ratio is None or float(coverage_ratio) < GATE_MIN_COVERAGE_RATIO
-    ):
+    elif grade == "reject" and (coverage_ratio is None or float(coverage_ratio) < GATE_MIN_COVERAGE_RATIO):
         verdict = GATE_NEEDS_REVIEW
         reason = (
             f"Nuotao Score {total} 为 Reject，但 11 维运营分覆盖率仅 {coverage_ratio}"
@@ -891,9 +905,7 @@ async def check_product_push_gate(
     from app.services.nuotao_selection_service import evaluate_product
 
     workspace_id = workspace_id or DEFAULT_WORKSPACE_ID
-    product = (
-        await session.execute(select(Product).where(Product.id == product_id))
-    ).scalar_one_or_none()
+    product = (await session.execute(select(Product).where(Product.id == product_id))).scalar_one_or_none()
     if product is None:
         return {
             "verdict": GATE_NEEDS_REVIEW,
@@ -904,14 +916,14 @@ async def check_product_push_gate(
 
     try:
         evaluation = await evaluate_product(
-            session, product.id, workspace_id=workspace_id,
+            session,
+            product.id,
+            workspace_id=workspace_id,
         )
         gate = evaluate_v3_gate(evaluation)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         # 评估不可用时不阻断也不放行，转人工确认
-        logger.warning(
-            "V3.0 闸门评估失败，转人工确认: product=%s, error=%s", product_id, e
-        )
+        logger.warning("V3.0 闸门评估失败，转人工确认: product=%s, error=%s", product_id, e)
         return {
             "verdict": GATE_NEEDS_REVIEW,
             "blocked": False,
@@ -934,9 +946,7 @@ def _parse_weight_kg(raw: Any) -> Decimal | None:
         return None
     if isinstance(raw, Decimal):
         return raw
-    matches = re.findall(
-        r"(\d+(?:\.\d+)?)\s*(kg|kgs|千克|公斤|g|克)?", str(raw).strip().lower()
-    )
+    matches = re.findall(r"(\d+(?:\.\d+)?)\s*(kg|kgs|千克|公斤|g|克)?", str(raw).strip().lower())
     if not matches:
         return None
     unit = next((m[1] for m in reversed(matches) if m[1]), "kg")
@@ -999,10 +1009,7 @@ async def run_v3_gate(
         meta=product_info if isinstance(product_info, dict) else None,
     )
     # 有来源键时 SKU 由 offer id 确定性派生；listing_data 已带 SKU 则沿用。
-    sku = str(
-        listing_data.get("sku")
-        or _generate_sku(str(listing_data.get("name") or ""), offer_id=source_offer_id)
-    )
+    sku = str(listing_data.get("sku") or _generate_sku(str(listing_data.get("name") or ""), offer_id=source_offer_id))
     name = str(listing_data.get("name") or product_info.get("name") or "未命名商品")
 
     source_price = _parse_decimal(product_info.get("price"))
@@ -1025,7 +1032,7 @@ async def run_v3_gate(
         from app.core.config import settings as _app_settings
 
         house_brand = (_app_settings.house_brand or "").strip()
-    except Exception:  # noqa: BLE001 — 品牌缺失不应阻断闸门落库
+    except Exception:
         house_brand = ""
 
     def _build_candidate() -> Product:
@@ -1073,6 +1080,7 @@ async def run_v3_gate(
     # image, tags or attributes. listing_data only went back to the caller in
     # the pipeline result; it never reached the product row.
     from sqlalchemy.orm.attributes import flag_modified
+
     from app.services.listing_gate import (
         collect_attributes,
         normalise_listing_images,
@@ -1080,9 +1088,7 @@ async def run_v3_gate(
         parse_dimensions,
     )
 
-    listing_media = normalise_listing_images(
-        listing_data.get("main_images") or listing_data.get("images")
-    )
+    listing_media = normalise_listing_images(listing_data.get("main_images") or listing_data.get("images"))
     listing_tag_names = normalise_listing_tags(listing_data.get("tags"))
     listing_attrs = collect_attributes(product_info)
     listing_dims = parse_dimensions(product_info.get("dimensions"))
@@ -1108,9 +1114,7 @@ async def run_v3_gate(
         "dimensions": product_info.get("dimensions"),
         "weight": product_info.get("weight"),
     }
-    has_snapshot_value = bool(
-        pipeline_input_snapshot["variations"] or pipeline_input_snapshot["price"]
-    )
+    has_snapshot_value = bool(pipeline_input_snapshot["variations"] or pipeline_input_snapshot["price"])
     if has_snapshot_value:
         product.meta = {
             **(product.meta or {}),
@@ -1134,9 +1138,7 @@ async def run_v3_gate(
 
     await session.flush()
 
-    evaluation = await evaluate_product(
-        session, product.id, workspace_id=workspace_id, trace_id=trace_id
-    )
+    evaluation = await evaluate_product(session, product.id, workspace_id=workspace_id, trace_id=trace_id)
     gate = evaluate_v3_gate(evaluation)
     gate["product_id"] = str(product.id)
     gate["sku"] = sku
@@ -1185,7 +1187,7 @@ async def _remember_listed_product(
             return
         await remember_wc_product(session, product=product, wc_id=int(wc_id))
         await session.flush()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("回写 WooCommerce 关联失败 sku=%s: %s", normalized, exc)
 
 
@@ -1205,9 +1207,7 @@ def _variation_price_profile(variations: Any) -> tuple[int, int]:
     if not isinstance(variations, list):
         return (0, 0)
     prices = [
-        str(v.get("price")).strip()
-        for v in variations
-        if isinstance(v, dict) and str(v.get("price") or "").strip()
+        str(v.get("price")).strip() for v in variations if isinstance(v, dict) and str(v.get("price") or "").strip()
     ]
     return (len(prices), len(set(prices)))
 
@@ -1226,9 +1226,7 @@ def _variations_look_degenerate(variations: Any) -> bool:
     return distinct <= 1
 
 
-def _prefer_richer_variations(
-    merged: dict[str, Any], snapshot_variations: Any
-) -> tuple[dict[str, Any], int]:
+def _prefer_richer_variations(merged: dict[str, Any], snapshot_variations: Any) -> tuple[dict[str, Any], int]:
     """当本次传入的变体价格退化、而落库快照更丰富时，用快照逐条修正。
 
     只在「长度一致」且「快照确实更丰富（有多个不同价）」时生效，并按变体名对齐
@@ -1323,15 +1321,19 @@ async def _hydrate_product_info(
         if explicit_id:
             try:
                 row = (
-                    await session.execute(
-                        sa_select(ProductModel)
-                        .where(
-                            ProductModel.id == uuid.UUID(explicit_id),
-                            ProductModel.deleted_at.is_(None),
+                    (
+                        await session.execute(
+                            sa_select(ProductModel)
+                            .where(
+                                ProductModel.id == uuid.UUID(explicit_id),
+                                ProductModel.deleted_at.is_(None),
+                            )
+                            .limit(1)
                         )
-                        .limit(1)
                     )
-                ).scalars().first()
+                    .scalars()
+                    .first()
+                )
             except (ValueError, AttributeError, TypeError):
                 logger.warning("Ignoring non-UUID product_id=%r in hydrate", explicit_id)
 
@@ -1342,23 +1344,25 @@ async def _hydrate_product_info(
                 meta=product_info if isinstance(product_info, dict) else None,
             )
             if offer_id:
-                row = await find_live_by_source(
-                    session, workspace_id=ws, source_offer_id=offer_id
-                )
+                row = await find_live_by_source(session, workspace_id=ws, source_offer_id=offer_id)
         if row is None:
             sku = str(product_info.get("sku") or "").strip()
             if sku:
                 row = (
-                    await session.execute(
-                        sa_select(ProductModel)
-                        .where(
-                            ProductModel.workspace_id == ws,
-                            ProductModel.sku == sku,
-                            ProductModel.deleted_at.is_(None),
+                    (
+                        await session.execute(
+                            sa_select(ProductModel)
+                            .where(
+                                ProductModel.workspace_id == ws,
+                                ProductModel.sku == sku,
+                                ProductModel.deleted_at.is_(None),
+                            )
+                            .limit(1)
                         )
-                        .limit(1)
                     )
-                ).scalars().first()
+                    .scalars()
+                    .first()
+                )
 
     merged = dict(product_info)
     if row is not None:
@@ -1379,23 +1383,23 @@ async def _hydrate_product_info(
                     snap_filled.append(key)
             if snap_filled:
                 logger.info(
-                    "Hydrated product_info for %s from meta.pipeline_input; filled=%s "
-                    "(variations=%d, price=%s)",
-                    product_info.get("name"), ",".join(snap_filled),
-                    len(merged.get("variations") or []), merged.get("price"),
+                    "Hydrated product_info for %s from meta.pipeline_input; filled=%s " "(variations=%d, price=%s)",
+                    product_info.get("name"),
+                    ",".join(snap_filled),
+                    len(merged.get("variations") or []),
+                    merged.get("price"),
                 )
 
             # BUG-27: 快照补空只解决「没有」，解决不了「有但错」。
             # 本次抓取把 18 个变体全填成同一个价时，快照里各 SKU 的真实价
             # 必须覆盖回来，否则多规格商品会统一定价。
-            merged, repaired = _prefer_richer_variations(
-                merged, snapshot.get("variations")
-            )
+            merged, repaired = _prefer_richer_variations(merged, snapshot.get("variations"))
             if repaired:
                 logger.warning(
                     "Variation prices looked degenerate for %s; restored %d price(s) "
                     "from meta.pipeline_input snapshot",
-                    product_info.get("name"), repaired,
+                    product_info.get("name"),
+                    repaired,
                 )
 
     # BUG-23 (2026-10-12): 「定位自己是哪一行」必须在「是否需要回填」判断之前完成。
@@ -1414,7 +1418,9 @@ async def _hydrate_product_info(
     if not lookup:
         logger.info(
             "Hydrate skipped: no 1688 source for product %s (price=%s, variations=%s)",
-            product_info.get("name"), needs_price, needs_variations,
+            product_info.get("name"),
+            needs_price,
+            needs_variations,
         )
         return merged
 
@@ -1425,9 +1431,7 @@ async def _hydrate_product_info(
         return merged
 
     if not fetched.get("success"):
-        logger.warning(
-            "Hydrate fetch unsuccessful for %s: %s", lookup, fetched.get("error")
-        )
+        logger.warning("Hydrate fetch unsuccessful for %s: %s", lookup, fetched.get("error"))
         return merged
 
     fresh = (fetched.get("data") or {}).get("product_info") or {}
@@ -1442,10 +1446,12 @@ async def _hydrate_product_info(
 
     if filled:
         logger.info(
-            "Hydrated product_info for %s from %s (network); filled=%s "
-            "(variations=%d, price=%s)",
-            product_info.get("name"), lookup, ",".join(filled),
-            len(merged.get("variations") or []), merged.get("price"),
+            "Hydrated product_info for %s from %s (network); filled=%s " "(variations=%d, price=%s)",
+            product_info.get("name"),
+            lookup,
+            ",".join(filled),
+            len(merged.get("variations") or []),
+            merged.get("price"),
         )
     return merged
 
@@ -1483,9 +1489,7 @@ async def run_pipeline(
 
     # BUG-15: 从既有候选行运行时请求体是薄壳（无价格/无变体），先按来源键回填，
     # 否则多规格商品会退化成单 SKU 简单商品、售价为空。
-    product_info = await _hydrate_product_info(
-        product_info, session=session, workspace_id=workspace_id
-    )
+    product_info = await _hydrate_product_info(product_info, session=session, workspace_id=workspace_id)
 
     # ===== 1688链接去重检查（业务规则：同一链接只能上架一次） =====
     if session is not None:
@@ -1493,8 +1497,10 @@ async def run_pipeline(
         source_offer_id = product_info.get("source_id", "").strip()
         if source_url or source_offer_id:
             from sqlalchemy import select as sa_select
-            from app.models.product import Product as ProductModel
+
             from app.core.workspace import DEFAULT_WORKSPACE_ID
+            from app.models.product import Product as ProductModel
+
             conditions = [
                 ProductModel.workspace_id == (workspace_id or DEFAULT_WORKSPACE_ID),
                 (ProductModel.source_url == source_url) if source_url else False,
@@ -1509,9 +1515,7 @@ async def run_pipeline(
                     conditions.append(ProductModel.id != uuid.UUID(hydrated_id))
                 except (ValueError, AttributeError, TypeError):
                     logger.warning("Invalid _hydrated_product_id=%r, skipping self-exclusion", hydrated_id)
-            existing = await session.execute(
-                sa_select(ProductModel).where(*conditions).limit(1)
-            )
+            existing = await session.execute(sa_select(ProductModel).where(*conditions).limit(1))
             duplicate = existing.scalar_one_or_none()
             if duplicate and current_sku and duplicate.sku == current_sku:
                 # 同一个 SKU 的自身记录（历史运行的幂等重跑），不是重复上架
@@ -1521,8 +1525,12 @@ async def run_pipeline(
                     f"该1688商品已存在系统中（ID: {duplicate.id}，SKU: {duplicate.sku}，状态: {duplicate.status}）。"
                     f"同一链接禁止重复上架。如需重新上架，请先删除原有记录。"
                 )
-            logger.info("Pipeline %s passed duplicate check: source_url=%s source_offer_id=%s",
-                       pipeline_id, source_url, source_offer_id)
+            logger.info(
+                "Pipeline %s passed duplicate check: source_url=%s source_offer_id=%s",
+                pipeline_id,
+                source_url,
+                source_offer_id,
+            )
 
     try:
         # Step 1: 商品信息输入
@@ -1549,7 +1557,7 @@ async def run_pipeline(
             else:
                 raise PipelineError(analysis_result.get("error", "Analysis failed"))
         except Exception as e:
-            errors.append(f"Analysis failed: {str(e)}")
+            errors.append(f"Analysis failed: {e!s}")
             steps_result["analysis"] = {"status": "failed", "error": str(e)}
             logger.error("Pipeline %s Step 2 (analysis) failed: %s", pipeline_id, str(e))
 
@@ -1574,12 +1582,15 @@ async def run_pipeline(
             if not readiness.ready:
                 logger.warning(
                     "Pipeline %s Step 2.5 (readiness) WARNING: score=%.1f missing=%s",
-                    pipeline_id, float(readiness.score), readiness.missing_fields,
+                    pipeline_id,
+                    float(readiness.score),
+                    readiness.missing_fields,
                 )
             else:
                 logger.info(
                     "Pipeline %s Step 2.5 (readiness) passed: score=%.1f",
-                    pipeline_id, float(readiness.score),
+                    pipeline_id,
+                    float(readiness.score),
                 )
         except Exception as e:
             steps_result["readiness"] = {"status": "skipped", "error": str(e)}
@@ -1590,50 +1601,50 @@ async def run_pipeline(
             main_image_result = run_main_image_workflow(product_info)
             if main_image_result["success"]:
                 main_image_data = main_image_result["data"]
-                
+
                 # BUG #5 fix: 生成实际图片（使用 Pollinations.ai 免费模型）
                 if session and main_image_data.get("directions"):
                     try:
                         from app.services.image_generation_service import generate_image_and_save
-                        import random
-                        
+
                         generated_images = []
                         directions = main_image_data.get("directions", [])
-                        
+
                         # 为每个方向生成一张图片（最多 3 张）
                         for i, direction in enumerate(directions[:3]):
                             direction_name = direction.get("direction", "")
                             description = direction.get("description", "")
-                            
+
                             # 构建英文 Prompt（将中文翻译为英文，用于 AI 图片生成）
                             # 简单翻译：移除中文，保留英文关键词
-                            name_en = product_info.get('name', 'product')
+                            name_en = product_info.get("name", "product")
                             # 尝试提取英文部分（如果有）
                             import re
-                            en_parts = re.findall(r'[a-zA-Z]+', name_en)
+
+                            en_parts = re.findall(r"[a-zA-Z]+", name_en)
                             if en_parts:
-                                name_en = ' '.join(en_parts[:10])
+                                name_en = " ".join(en_parts[:10])
                             else:
-                                name_en = 'outdoor folding chair'  # 默认英文描述
-                            
+                                name_en = "outdoor folding chair"  # 默认英文描述
+
                             direction_en = direction_name
                             # 翻译常见方向名称
                             direction_map = {
-                                '白底清爽': 'white background clean',
-                                '真实场景': 'realistic outdoor scene',
-                                '促销转化': 'promotional sale',
-                                '生活方式': 'lifestyle scene',
-                                '细节展示': 'product detail closeup'
+                                "白底清爽": "white background clean",
+                                "真实场景": "realistic outdoor scene",
+                                "促销转化": "promotional sale",
+                                "生活方式": "lifestyle scene",
+                                "细节展示": "product detail closeup",
                             }
-                            direction_en = direction_map.get(direction_name, 'product photography')
-                            
+                            direction_en = direction_map.get(direction_name, "product photography")
+
                             description_en = description
                             # 简单移除中文字符，保留英文
-                            description_en = re.sub(r'[\u4e00-\u9fff]+', ' ', description_en)
-                            description_en = ' '.join(description_en.split())  # 清理多余空格
-                            
+                            description_en = re.sub(r"[\u4e00-\u9fff]+", " ", description_en)
+                            description_en = " ".join(description_en.split())  # 清理多余空格
+
                             prompt = f"{name_en}, {direction_en}, {description_en}, premium quality, e-commerce photography, high detail"
-                            
+
                             # 使用 Pollinations.ai 免费模型
                             gen_task = await generate_image_and_save(
                                 session,
@@ -1643,18 +1654,27 @@ async def run_pipeline(
                                 width=1024,
                                 height=1024,
                             )
-                            
+
                             if gen_task and gen_task.image_url:
                                 generated_images.append(gen_task.image_url)
-                                logger.info("Pipeline %s Step 3: generated image %d/%d: %s", 
-                                           pipeline_id, i+1, min(3, len(directions)), gen_task.image_url)
-                        
+                                logger.info(
+                                    "Pipeline %s Step 3: generated image %d/%d: %s",
+                                    pipeline_id,
+                                    i + 1,
+                                    min(3, len(directions)),
+                                    gen_task.image_url,
+                                )
+
                         if generated_images:
                             main_image_data["generated_images"] = generated_images
-                            logger.info("Pipeline %s Step 3: successfully generated %d images", pipeline_id, len(generated_images))
+                            logger.info(
+                                "Pipeline %s Step 3: successfully generated %d images",
+                                pipeline_id,
+                                len(generated_images),
+                            )
                     except Exception as img_err:
                         logger.warning("Pipeline %s Step 3: image generation failed: %s", pipeline_id, str(img_err))
-                
+
                 steps_result["main_image"] = {
                     "status": "completed",
                     "data": main_image_data,
@@ -1664,7 +1684,7 @@ async def run_pipeline(
             else:
                 raise PipelineError(main_image_result.get("error", "Main image generation failed"))
         except Exception as e:
-            errors.append(f"Main image generation failed: {str(e)}")
+            errors.append(f"Main image generation failed: {e!s}")
             steps_result["main_image"] = {"status": "failed", "error": str(e)}
             logger.error("Pipeline %s Step 3 (main_image) failed: %s", pipeline_id, str(e))
 
@@ -1679,8 +1699,12 @@ async def run_pipeline(
                 steps_result["prompt"] = {
                     "status": "completed",
                     "data": {
-                        "main_image_prompt": main_prompt_result["data"]["full_prompt"] if main_prompt_result["success"] else "",
-                        "detail_image_prompt": detail_prompt_result["data"]["full_prompt"] if detail_prompt_result["success"] else "",
+                        "main_image_prompt": main_prompt_result["data"]["full_prompt"]
+                        if main_prompt_result["success"]
+                        else "",
+                        "detail_image_prompt": detail_prompt_result["data"]["full_prompt"]
+                        if detail_prompt_result["success"]
+                        else "",
                         "prompt_parts": main_prompt_result["data"]["parts"] if main_prompt_result["success"] else {},
                     },
                     "timestamp": datetime.now().isoformat(),
@@ -1689,7 +1713,7 @@ async def run_pipeline(
             else:
                 steps_result["prompt"] = {"status": "skipped", "reason": "No product report available"}
         except Exception as e:
-            errors.append(f"Prompt generation failed: {str(e)}")
+            errors.append(f"Prompt generation failed: {e!s}")
             steps_result["prompt"] = {"status": "failed", "error": str(e)}
             logger.error("Pipeline %s Step 4 (prompt) failed: %s", pipeline_id, str(e))
 
@@ -1704,17 +1728,20 @@ async def run_pipeline(
                 if english_name and not _has_cjk(english_name):
                     localized_mi = localize_main_image_prompts(main_image_data, english_name)
                     steps_result["main_image"]["data"] = localized_mi
-            except Exception as loc_err:  # noqa: BLE001
+            except Exception as loc_err:
                 logger.warning("Backfill English main-image prompt failed: %s", loc_err)
             steps_result["listing_data"] = {
                 "status": "completed",
                 "data": listing_data,
                 "timestamp": datetime.now().isoformat(),
             }
-            logger.info("Pipeline %s Step 5 (listing_data) completed; localization=%s",
-                        pipeline_id, listing_data.get("_localization", {}).get("status", "n/a"))
+            logger.info(
+                "Pipeline %s Step 5 (listing_data) completed; localization=%s",
+                pipeline_id,
+                listing_data.get("_localization", {}).get("status", "n/a"),
+            )
         except Exception as e:
-            errors.append(f"Listing data generation failed: {str(e)}")
+            errors.append(f"Listing data generation failed: {e!s}")
             steps_result["listing_data"] = {"status": "failed", "error": str(e)}
             logger.error("Pipeline %s Step 5 (listing_data) failed: %s", pipeline_id, str(e))
 
@@ -1741,7 +1768,9 @@ async def run_pipeline(
                 }
                 logger.info(
                     "Pipeline %s Step 6 (v3_gate) completed: verdict=%s, nuotao=%s, failed=%s",
-                    pipeline_id, gate.get("verdict"), gate.get("nuotao_total"),
+                    pipeline_id,
+                    gate.get("verdict"),
+                    gate.get("nuotao_total"),
                     gate.get("veto_failed"),
                 )
             except Exception as e:
@@ -1753,9 +1782,7 @@ async def run_pipeline(
                 "status": "skipped",
                 "reason": "未提供数据库会话，V3.0 选品闸门未执行",
             }
-            logger.warning(
-                "Pipeline %s Step 6 (v3_gate) skipped: no DB session supplied", pipeline_id
-            )
+            logger.warning("Pipeline %s Step 6 (v3_gate) skipped: no DB session supplied", pipeline_id)
 
         # Step 7: 上架WooCommerce（可选，需要人工确认；被闸门否决则阻断）
         # 闸门否决要在人工确认前就暴露：若仍提示「请确认上架」，被否决的产品
@@ -1772,7 +1799,8 @@ async def run_pipeline(
             }
             logger.warning(
                 "Pipeline %s Step 7 (listing) blocked by V3.0 gate: %s",
-                pipeline_id, (gate or {}).get("veto_failed"),
+                pipeline_id,
+                (gate or {}).get("veto_failed"),
             )
         elif gate_needs_review:
             # Needs-review is checked BEFORE auto_list: with auto_list ahead, this
@@ -1800,7 +1828,11 @@ async def run_pipeline(
                         "timestamp": datetime.now().isoformat(),
                     }
                     if listing_result.get("success"):
-                        logger.info("Pipeline %s Step 7 (listing) completed: WC ID=%s", pipeline_id, listing_result.get("woocommerce_id"))
+                        logger.info(
+                            "Pipeline %s Step 7 (listing) completed: WC ID=%s",
+                            pipeline_id,
+                            listing_result.get("woocommerce_id"),
+                        )
                         # 上架成功必须回写本地关联，否则本地行永远没有
                         # meta.woocommerce_id，后续任何一次推送都会重新 POST 建新商品。
                         if session is not None and listing_result.get("woocommerce_id"):
@@ -1814,19 +1846,20 @@ async def run_pipeline(
                                     listing_data=listing_data,
                                     wc_result=listing_result,
                                     workspace_id=workspace_id or DEFAULT_WORKSPACE_ID,
-                                    source_url=str(
-                                        (product_info or {}).get("source_url") or ""
-                                    ),
+                                    source_url=str((product_info or {}).get("source_url") or ""),
                                 )
                                 if up.get("product_id"):
                                     logger.info(
                                         "Pipeline %s local product upserted: product_id=%s created=%s",
-                                        pipeline_id, up.get("product_id"), up.get("created"),
+                                        pipeline_id,
+                                        up.get("product_id"),
+                                        up.get("created"),
                                     )
-                            except Exception as upsert_exc:  # noqa: BLE001
+                            except Exception as upsert_exc:
                                 logger.warning(
                                     "Pipeline %s local product upsert failed: %s",
-                                    pipeline_id, upsert_exc,
+                                    pipeline_id,
+                                    upsert_exc,
                                 )
 
                             await _remember_listed_product(
@@ -1837,9 +1870,11 @@ async def run_pipeline(
                             )
                     else:
                         errors.append(f"Listing failed: {listing_result.get('error')}")
-                        logger.error("Pipeline %s Step 7 (listing) failed: %s", pipeline_id, listing_result.get("error"))
+                        logger.error(
+                            "Pipeline %s Step 7 (listing) failed: %s", pipeline_id, listing_result.get("error")
+                        )
             except Exception as e:
-                errors.append(f"Listing failed: {str(e)}")
+                errors.append(f"Listing failed: {e!s}")
                 steps_result["listing"] = {"status": "failed", "error": str(e)}
                 logger.error("Pipeline %s Step 7 (listing) failed: %s", pipeline_id, str(e))
         else:
@@ -1887,8 +1922,14 @@ async def run_pipeline(
         if gate_blocked:
             result["error"] = f"V3.0 选品闸门否决，禁止上架：{(gate or {}).get('reason')}"
 
-        logger.info("Pipeline %s finished: status=%s, completed=%d/%d, errors=%d",
-                    pipeline_id, overall_status, completed_steps, total_steps, len(errors))
+        logger.info(
+            "Pipeline %s finished: status=%s, completed=%d/%d, errors=%d",
+            pipeline_id,
+            overall_status,
+            completed_steps,
+            total_steps,
+            len(errors),
+        )
 
         return result
 
@@ -1927,7 +1968,7 @@ _DETAIL_IMG_PROMPTS = [
 
 
 async def _auto_generate_missing_images(
-    session: "AsyncSession",
+    session: AsyncSession,
     listing_data: dict[str, Any],
     pipeline_result: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1971,7 +2012,9 @@ async def _auto_generate_missing_images(
             if task and task.image_url and task.image_url not in existing_main + new_main_urls:
                 new_main_urls.append(task.image_url)
                 gen_stats["generated_main"] += 1
-                logger.info("Auto-generated main image %d/%d: %s", gen_stats["generated_main"], needed_main, task.image_url)
+                logger.info(
+                    "Auto-generated main image %d/%d: %s", gen_stats["generated_main"], needed_main, task.image_url
+                )
         except Exception as e:
             gen_stats["errors"].append(f"main_image_gen_{i}: {str(e)[:100]}")
             logger.warning("Auto-generate main image failed: %s", str(e))
@@ -1996,7 +2039,12 @@ async def _auto_generate_missing_images(
             if task and task.image_url and task.image_url not in existing_detail + new_detail_urls:
                 new_detail_urls.append(task.image_url)
                 gen_stats["generated_detail"] += 1
-                logger.info("Auto-generated detail image %d/%d: %s", gen_stats["generated_detail"], needed_detail, task.image_url)
+                logger.info(
+                    "Auto-generated detail image %d/%d: %s",
+                    gen_stats["generated_detail"],
+                    needed_detail,
+                    task.image_url,
+                )
         except Exception as e:
             gen_stats["errors"].append(f"detail_image_gen_{i}: {str(e)[:100]}")
             logger.warning("Auto-generate detail image failed: %s", str(e))
@@ -2014,9 +2062,12 @@ async def _auto_generate_missing_images(
 
     logger.info(
         "Auto-image-gen done: main=%d/%d detail=%d/%d total_gen=%d errors=%d",
-        len(all_main), REQUIRED_MAIN_IMAGES,
-        len(all_detail), REQUIRED_DETAIL_IMAGES,
-        gen_stats["total_generated"], len(gen_stats["errors"]),
+        len(all_main),
+        REQUIRED_MAIN_IMAGES,
+        len(all_detail),
+        REQUIRED_DETAIL_IMAGES,
+        gen_stats["total_generated"],
+        len(gen_stats["errors"]),
     )
     return listing_data, gen_stats
 
@@ -2026,7 +2077,7 @@ async def confirm_and_list(
     *,
     status: str = "publish",
     force: bool = False,
-    session: "AsyncSession" | None = None,
+    session: AsyncSession | None = None,
 ) -> dict[str, Any]:
     """
     人工确认后执行上架
@@ -2057,14 +2108,15 @@ async def confirm_and_list(
         if not gate.get("passed") and not force and status != "draft":
             logger.info(
                 "Image gate failed for sku=%s, auto-generating missing images: %s",
-                listing_data.get("sku", ""), gate_notice,
+                listing_data.get("sku", ""),
+                gate_notice,
             )
             # 从 pipeline_result 提取 product_info 用于生图 prompt
-            product_info = (
-                (pipeline_result.get("data") or {}).get("product_info") or {}
-            )
+            product_info = (pipeline_result.get("data") or {}).get("product_info") or {}
             listing_data, gen_stats = await _auto_generate_missing_images(
-                session, listing_data, pipeline_result,
+                session,
+                listing_data,
+                pipeline_result,
             )
             # 重新检查门禁
             gate2 = check_image_gate(listing_data)
@@ -2072,7 +2124,8 @@ async def confirm_and_list(
                 notice2 = "；".join(gate2.get("reasons", []))
                 logger.warning(
                     "Image gate still failed after auto-generation: %s (gen_stats=%s)",
-                    notice2, gen_stats,
+                    notice2,
+                    gen_stats,
                 )
                 return {
                     "success": False,
@@ -2082,7 +2135,9 @@ async def confirm_and_list(
                 }
             logger.info(
                 "Image gate passed after auto-generation: main=%d detail=%d gen_stats=%s",
-                gate2["main_count"], gate2["detail_count"], gen_stats,
+                gate2["main_count"],
+                gate2["detail_count"],
+                gen_stats,
             )
 
         # Vision 质量检查（SOP Step 6）：非阻断，只记录检查结果。
@@ -2100,14 +2155,16 @@ async def confirm_and_list(
                     reference_url=ref_url,
                     image_type="main",
                 )
-                quality_checks.append({
-                    "url": generated[0],
-                    "passed": result.passed,
-                    "score": result.score,
-                    "checked": result.checked,
-                    "findings": len(result.findings),
-                    "report": format_quality_report(result),
-                })
+                quality_checks.append(
+                    {
+                        "url": generated[0],
+                        "passed": result.passed,
+                        "score": result.score,
+                        "checked": result.checked,
+                        "findings": len(result.findings),
+                        "report": format_quality_report(result),
+                    }
+                )
                 if not result.checked:
                     logger.warning(
                         "Pipeline Step 6: Vision quality check skipped: %s",
@@ -2116,7 +2173,8 @@ async def confirm_and_list(
                 elif not result.passed:
                     logger.warning(
                         "Pipeline Step 6: Vision quality check FAILED: score=%.2f findings=%d",
-                        result.score, len(result.findings),
+                        result.score,
+                        len(result.findings),
                     )
                 else:
                     logger.info(
@@ -2153,12 +2211,15 @@ async def confirm_and_list(
                     if wc_pipeline.success:
                         logger.info(
                             "Pipeline: uploaded %d/%d images to WC media for product %d",
-                            wc_pipeline.uploaded, wc_pipeline.total, wc_id,
+                            wc_pipeline.uploaded,
+                            wc_pipeline.total,
+                            wc_id,
                         )
                     else:
                         logger.warning(
                             "Pipeline: image WC pipeline failed: %d/%d uploaded",
-                            wc_pipeline.uploaded, wc_pipeline.total,
+                            wc_pipeline.uploaded,
+                            wc_pipeline.total,
                         )
             except Exception as wc_img_err:
                 logger.warning("Pipeline: image WC pipeline error: %s", str(wc_img_err))
@@ -2175,10 +2236,10 @@ async def confirm_and_list(
 
 
 async def upsert_local_listed_product(
-    db: "AsyncSession",
+    db: AsyncSession,
     listing_data: dict[str, Any],
     wc_result: dict[str, Any],
-    workspace_id: "UUID",
+    workspace_id: UUID,
     *,
     source: str = "pipeline",
     source_url: str = "",
@@ -2295,7 +2356,9 @@ async def upsert_local_listed_product(
     await db.refresh(row)
     logger.info(
         "Upserted local product sku=%s wc_id=%s created=%s",
-        sku, wc_id, created,
+        sku,
+        wc_id,
+        created,
     )
     return {"product_id": str(row.id), "created": created}
 
@@ -2374,8 +2437,9 @@ def _has_minimal_data(result: dict[str, Any]) -> bool:
     info = ((result or {}).get("data") or {}).get("product_info") or {}
     has_name = bool(str(info.get("name") or "").strip())
     has_price = bool(info.get("price"))
-    has_image = bool((info.get("images") or []))
+    has_image = bool(info.get("images") or [])
     return has_name and has_price and has_image
+
 
 # 1688 开放平台错误码 → 用户可读提示的翻译表。
 # 命中键（子串匹配，大小写不敏感）即返回 (用户可读中文, 稳定的 error_code 键)。
@@ -2458,8 +2522,13 @@ async def _cached_fetch_1688_product(url_or_id: str) -> dict[str, Any]:
             logger.warning("1688 _cached_fetch: to_thread returned None -> Fetch returned None")
     except Exception as _thread_err:
         import traceback as _tb2
-        logger.error("1688 _cached_fetch: to_thread RAISED %s: %s\n%s",
-                     type(_thread_err).__name__, str(_thread_err), _tb2.format_exc())
+
+        logger.error(
+            "1688 _cached_fetch: to_thread RAISED %s: %s\n%s",
+            type(_thread_err).__name__,
+            str(_thread_err),
+            _tb2.format_exc(),
+        )
         result = None
     if result is None:
         result = {"success": False, "error": "Fetch returned None", "data": None}
@@ -2468,13 +2537,12 @@ async def _cached_fetch_1688_product(url_or_id: str) -> dict[str, Any]:
         retry = await _fetch_1688_product(url_or_id)
         if retry is None:
             retry = {"success": False, "error": "Retry returned None", "data": None}
-        first_info = ((result.get("data") or {}).get("product_info") or {})
-        retry_info = ((retry.get("data") or {}).get("product_info") or {})
+        first_info = (result.get("data") or {}).get("product_info") or {}
+        retry_info = (retry.get("data") or {}).get("product_info") or {}
         # 如果首次失败但重试成功，无论丰富度如何都保留重试结果
-        if (not result.get("success")) and retry.get("success"):
-            retry["merged_from_retry"] = True
-            result = retry
-        elif _extract_richness(retry_info) > _extract_richness(first_info):
+        if ((not result.get("success")) and retry.get("success")) or _extract_richness(retry_info) > _extract_richness(
+            first_info
+        ):
             retry["merged_from_retry"] = True
             result = retry
     elif _is_sparse_fetch(result):
@@ -2517,9 +2585,9 @@ def parse_1688_url(url: str) -> str:
     # 从URL中提取offer ID
     # 匹配 /offer/数字.html 或 offerId=数字
     patterns = [
-        r'/offer/(\d+)\.html',
-        r'offerId=(\d+)',
-        r'offer/(\d+)',
+        r"/offer/(\d+)\.html",
+        r"offerId=(\d+)",
+        r"offer/(\d+)",
     ]
 
     for pattern in patterns:
@@ -2560,7 +2628,7 @@ def convert_1688_to_pipeline_input(
     # 价格：只保留纯数值。1688 常返回 "¥20" 或 "6.7-19.7" 区间字符串，
     # 直接带入 number 输入框会造成解析失败；优先取太阳能/充电款价格。
     raw_price = str(product.get("price", "")).strip()
-    
+
     # 从 SKU 列表提取太阳能/充电款价格（最高价）
     sku_info = product.get("sku_list") or product.get("skuInfos") or []
     solar_sku_price = 0.0
@@ -2581,12 +2649,14 @@ def convert_1688_to_pipeline_input(
                         sku_name = " / ".join(parts)
                 is_solar = any(kw in sku_name for kw in ["太阳能", "充电", "solar", "charging", "USB"])
                 try:
-                    sku_price = float(str(s.get("price", 0) or s.get("skuPrice", 0) or 0).replace("¥", "").replace(",", ""))
+                    sku_price = float(
+                        str(s.get("price", 0) or s.get("skuPrice", 0) or 0).replace("¥", "").replace(",", "")
+                    )
                     if is_solar and sku_price > solar_sku_price:
                         solar_sku_price = sku_price
                 except (ValueError, TypeError):
                     pass
-    
+
     # 如果找到太阳能 SKU 价格，使用它
     if solar_sku_price > 0:
         raw_price = str(solar_sku_price)
@@ -2607,11 +2677,7 @@ def convert_1688_to_pipeline_input(
                 raw_price = str(max_price)
             else:
                 first_price = price_info[0]
-                raw_price = (
-                    str(first_price.get("price", ""))
-                    if isinstance(first_price, dict)
-                    else str(first_price)
-                )
+                raw_price = str(first_price.get("price", "")) if isinstance(first_price, dict) else str(first_price)
     parsed_price = _parse_decimal(raw_price)
     price = str(parsed_price) if parsed_price is not None else ""
 
@@ -2635,9 +2701,7 @@ def convert_1688_to_pipeline_input(
     materials = []
     for attr in attributes if isinstance(attributes, list) else []:
         if isinstance(attr, dict):
-            attr_name = (
-                attr.get("name") or attr.get("attributeName") or ""
-            ).lower()
+            attr_name = (attr.get("name") or attr.get("attributeName") or "").lower()
             if "材质" in attr_name or "material" in attr_name:
                 materials.append(attr.get("value", ""))
 
@@ -2647,9 +2711,7 @@ def convert_1688_to_pipeline_input(
     pack = {}
     for attr in attributes if isinstance(attributes, list) else []:
         if isinstance(attr, dict):
-            attr_name_raw = str(
-                attr.get("name") or attr.get("attributeName") or ""
-            )
+            attr_name_raw = str(attr.get("name") or attr.get("attributeName") or "")
             attr_name = attr_name_raw.lower()
             for axis in ("长", "宽", "高"):
                 if attr_name.startswith("包装" + axis):
@@ -2659,9 +2721,7 @@ def convert_1688_to_pipeline_input(
     if not dimensions:
         for attr in attributes if isinstance(attributes, list) else []:
             if isinstance(attr, dict):
-                attr_name = (
-                    attr.get("name") or attr.get("attributeName") or ""
-                ).lower()
+                attr_name = (attr.get("name") or attr.get("attributeName") or "").lower()
                 if "尺寸" in attr_name or "dimension" in attr_name or "规格" in attr_name:
                     dimensions = attr.get("value", "")
                     break
@@ -2671,18 +2731,14 @@ def convert_1688_to_pipeline_input(
     weight = ""
     for attr in attributes if isinstance(attributes, list) else []:
         if isinstance(attr, dict):
-            attr_name_raw = str(
-                attr.get("name") or attr.get("attributeName") or ""
-            )
+            attr_name_raw = str(attr.get("name") or attr.get("attributeName") or "")
             attr_name = attr_name_raw.lower()
             if "重量" in attr_name or "weight" in attr_name:
                 unit_match = re.search(r"[(（]([^)）]{1,6})[)）]", attr_name_raw)
                 unit_hint = unit_match.group(1).strip() if unit_match else ""
                 raw_value = str(attr.get("value", ""))
                 # ROUND-4D: 值本身已带单位时不要重复追加
-                if unit_hint and not re.search(
-                    r"\d\s*" + re.escape(unit_hint), raw_value, re.I
-                ):
+                if unit_hint and not re.search(r"\d\s*" + re.escape(unit_hint), raw_value, re.I):
                     weight = f"{raw_value} {unit_hint}".strip()
                 else:
                     weight = raw_value
@@ -2694,14 +2750,7 @@ def convert_1688_to_pipeline_input(
         images = product.get("imageUrls", [])
     if isinstance(images, list):
         image_urls = [
-            (
-                img.get("url")
-                or img.get("imageUrl")
-                or img.get("urls")
-                or ""
-            )
-            if isinstance(img, dict)
-            else str(img)
+            (img.get("url") or img.get("imageUrl") or img.get("urls") or "") if isinstance(img, dict) else str(img)
             for img in images
             if img
         ]
@@ -2709,12 +2758,7 @@ def convert_1688_to_pipeline_input(
         image_urls = []
 
     # 提取类目
-    category = (
-        product.get("category_name")
-        or product.get("categoryName")
-        or product.get("category")
-        or ""
-    )
+    category = product.get("category_name") or product.get("categoryName") or product.get("category") or ""
 
     # 提取SKU信息
     sku_info = product.get("sku_list") or product.get("skuInfos") or []
@@ -2728,12 +2772,7 @@ def convert_1688_to_pipeline_input(
         2. 1688 API skuInfos.attributes 数组（颜色/规格）
         3. 单 SKU 时的属性表兜底
         """
-        direct = (
-            s.get("skuName")
-            or s.get("name")
-            or s.get("specName")
-            or ""
-        )
+        direct = s.get("skuName") or s.get("name") or s.get("specName") or ""
         if str(direct).strip():
             return str(direct).strip()
         attrs = s.get("attributes") or []
@@ -2779,12 +2818,7 @@ def convert_1688_to_pipeline_input(
 
     def _extract_sku_code(s: dict) -> str:
         """从单个 SKU 提取编码。"""
-        return str(
-            s.get("skuCode")
-            or s.get("skuId")
-            or s.get("id")
-            or ""
-        ).strip()
+        return str(s.get("skuCode") or s.get("skuId") or s.get("id") or "").strip()
 
     if isinstance(sku_info, list) and sku_info:
         best_sku = None
@@ -2816,12 +2850,14 @@ def convert_1688_to_pipeline_input(
         for s in sku_info:
             if not isinstance(s, dict):
                 continue
-            variations.append({
-                "sku": _extract_sku_code(s),
-                "name": _extract_sku_name(s),
-                "price": str(_extract_sku_price(s)) if _extract_sku_price(s) > 0 else "",
-                "stock_quantity": _extract_sku_stock(s),
-            })
+            variations.append(
+                {
+                    "sku": _extract_sku_code(s),
+                    "name": _extract_sku_name(s),
+                    "price": str(_extract_sku_price(s)) if _extract_sku_price(s) > 0 else "",
+                    "stock_quantity": _extract_sku_stock(s),
+                }
+            )
 
     return {
         "name": name,
@@ -2840,7 +2876,8 @@ def convert_1688_to_pipeline_input(
         "sku": sku,
         "images": image_urls[:10],  # 最多10张图片
         "attributes": attributes,  # ROUND-4A: 保留原始属性表供 listing_gate 消费
-        "supplier": product.get("supplier") or {
+        "supplier": product.get("supplier")
+        or {
             "company_name": product.get("company_name", ""),
             "login_id": product.get("supplier_login_id", ""),
         },
@@ -2870,8 +2907,8 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
 
         # Step 2: 直接使用 Scrapling 爬虫获取商品数据
         from app.services.scrape_1688 import (
-            scrape_1688_product,
             parse_1688_moon_chair_data_for_id,
+            scrape_1688_product,
         )
 
         logger.info("1688 import %s: using Scrapling to fetch product", import_id)
@@ -2894,15 +2931,20 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
                 scraped = (await asyncio.gather(scrape_1688_product(url_or_id)))[0]
             except StopIteration as _si:
                 from app.services.scrape_1688 import ScrapedProductData
+
                 scraped = _si.value if isinstance(_si.value, ScrapedProductData) else None
                 if scraped is None:
                     raise
             for _retry in range(2):
                 _is_generic = (
-                    scraped.name in ("1688 Product", "1688产品", "Product", "商品") or
-                    (scraped.name and len(scraped.name) < 10) or
-                    (scraped.variations and len(scraped.variations) == 1 and
-                     scraped.variations[0].get("name", "") in ("", "SKU", "SKU1", "Variation 1")) or
+                    scraped.name in ("1688 Product", "1688产品", "Product", "商品")
+                    or (scraped.name and len(scraped.name) < 10)
+                    or (
+                        scraped.variations
+                        and len(scraped.variations) == 1
+                        and scraped.variations[0].get("name", "") in ("", "SKU", "SKU1", "Variation 1")
+                    )
+                    or
                     # D8-F(审计 N1): 价格缺失/为0 也算 generic——删 price=35.8 伪造后，
                     # price 解析失败会保持 0，必须判 generic 走 fallback/fail-closed，
                     # 否则 price=0 会被标 scrapling 当真实数据放行。
@@ -2910,13 +2952,13 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
                 )
                 if not _is_generic:
                     break
-                logger.info("1688 import %s: Scrapling returned generic (attempt %d), retrying",
-                            import_id, _retry + 1)
+                logger.info("1688 import %s: Scrapling returned generic (attempt %d), retrying", import_id, _retry + 1)
                 await asyncio.sleep(2)
                 try:
                     scraped = (await asyncio.gather(scrape_1688_product(url_or_id)))[0]
                 except StopIteration as _si:
                     from app.services.scrape_1688 import ScrapedProductData
+
                     scraped = _si.value if isinstance(_si.value, ScrapedProductData) else None
                     if scraped is None:
                         raise
@@ -2924,10 +2966,14 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
             # Check if the scraped data is generic/placeholder data
             # 1688 pages require JavaScript rendering, so Scrapling returns generic data
             is_generic_data = (
-                scraped.name in ("1688 Product", "1688产品", "Product", "商品") or
-                (scraped.name and len(scraped.name) < 10) or
-                (scraped.variations and len(scraped.variations) == 1 and
-                 scraped.variations[0].get("name", "") in ("", "SKU", "SKU1", "Variation 1")) or
+                scraped.name in ("1688 Product", "1688产品", "Product", "商品")
+                or (scraped.name and len(scraped.name) < 10)
+                or (
+                    scraped.variations
+                    and len(scraped.variations) == 1
+                    and scraped.variations[0].get("name", "") in ("", "SKU", "SKU1", "Variation 1")
+                )
+                or
                 # D8-F(审计 N1): 价格缺失/为0 判 generic（配套删 price=35.8 伪造）
                 (not scraped.price_cny or float(scraped.price_cny or 0) <= 0)
             )
@@ -2938,7 +2984,8 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
             logger.warning(
                 "1688 import %s: Scrapling returned generic data (or hardcoded fallback used), "
                 "using hardcoded fallback for product %s",
-                import_id, product_id,
+                import_id,
+                product_id,
             )
             # Use hardcoded fallback for known products
             raw_data = parse_1688_moon_chair_data_for_id(product_id)
@@ -2975,7 +3022,9 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
                     len(raw_data.get("sku_list", [])),
                 )
             else:
-                raise RuntimeError(f"Scrapling returned generic data and no hardcoded fallback for product {product_id}")
+                raise RuntimeError(
+                    f"Scrapling returned generic data and no hardcoded fallback for product {product_id}"
+                )
         else:
             product_detail = {
                 "success": True,
@@ -3032,9 +3081,13 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
             source_id=product_id,
         )
 
-        logger.info("1688 import %s: converted product info: name=%s, sku=%s, images=%d",
-                    import_id, product_info.get("name"), product_info.get("sku"),
-                    len(product_info.get("images", [])))
+        logger.info(
+            "1688 import %s: converted product info: name=%s, sku=%s, images=%d",
+            import_id,
+            product_info.get("name"),
+            product_info.get("sku"),
+            len(product_info.get("images", [])),
+        )
 
         return {
             "success": True,
@@ -3091,7 +3144,7 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
         else:
             return {
                 "success": False,
-                "error": f"Scrapling failed: {str(scrape_err)}",
+                "error": f"Scrapling failed: {scrape_err!s}",
                 "error_code": "scrapling_failed",
                 "data": {"import_id": import_id, "source_url": url_or_id},
             }
@@ -3123,9 +3176,13 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
             source_id=product_id,
         )
 
-        logger.info("1688 import %s: converted product info: name=%s, sku=%s, images=%d",
-                    import_id, product_info.get("name"), product_info.get("sku"),
-                    len(product_info.get("images", [])))
+        logger.info(
+            "1688 import %s: converted product info: name=%s, sku=%s, images=%d",
+            import_id,
+            product_info.get("name"),
+            product_info.get("sku"),
+            len(product_info.get("images", [])),
+        )
 
         return {
             "success": True,
@@ -3144,11 +3201,12 @@ async def _fetch_1688_product(url_or_id: str) -> dict[str, Any]:
         logger.error("1688 import %s: URL parse error: %s", import_id, str(e))
         return {
             "success": False,
-            "error": f"URL解析失败: {str(e)}",
+            "error": f"URL解析失败: {e!s}",
             "data": {"import_id": import_id, "source_url": url_or_id},
         }
     except Exception as e:
         import traceback as _tb
+
         logger.error("1688 import %s: unexpected error: %s\n%s", import_id, str(e), _tb.format_exc())
         return {
             "success": False,
@@ -3187,8 +3245,7 @@ async def import_from_1688(
     Returns:
         导入结果，包含商品信息和可选的工作流结果
     """
-    logger.info("1688 import started: url=%s, auto_run=%s, auto_list=%s",
-                url_or_id, auto_run_pipeline, auto_list)
+    logger.info("1688 import started: url=%s, auto_run=%s, auto_list=%s", url_or_id, auto_run_pipeline, auto_list)
 
     # Step 1-3：阻塞抓取放线程池，避免卡死事件循环
     # ROUND-4E: 牛顿抓取可能超过入口网关超时导致客户端 499，缓存供幂等重试
@@ -3207,8 +3264,7 @@ async def import_from_1688(
     _is_authentic = data_source in _AUTHENTIC_SOURCES
     if not _is_authentic:
         logger.warning(
-            "1688 import %s: data_source=%s — 非真实来源，阻断自动流转/上架 "
-            "(fail-closed); 仅供人工复核。",
+            "1688 import %s: data_source=%s — 非真实来源，阻断自动流转/上架 " "(fail-closed); 仅供人工复核。",
             url_or_id,
             data_source,
         )
@@ -3247,8 +3303,7 @@ async def import_from_1688(
     result["data"]["pipeline_result"] = pipeline_result
     result["data"]["pipeline_status"] = pipeline_result.get("data", {}).get("status", "unknown")
 
-    logger.info("1688 import completed: success=True, pipeline_status=%s",
-                result["data"]["pipeline_status"])
+    logger.info("1688 import completed: success=True, pipeline_status=%s", result["data"]["pipeline_status"])
     return result
 
 
@@ -3279,10 +3334,7 @@ async def import_and_analyze_from_1688(
     supplier = product_info.get("supplier")
     if isinstance(supplier, dict) and not product_info.get("supplier_name"):
         product_info["supplier_name"] = (
-            supplier.get("company_name")
-            or supplier.get("name")
-            or supplier.get("member_id")
-            or ""
+            supplier.get("company_name") or supplier.get("name") or supplier.get("member_id") or ""
         )
 
     try:
@@ -3313,4 +3365,3 @@ async def import_and_analyze_from_1688(
         },
         "error": None,
     }
-

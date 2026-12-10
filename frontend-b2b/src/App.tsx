@@ -10,6 +10,12 @@ import {
 } from '@ant-design/icons'
 import { AuthProvider, useAuth } from './auth'
 import { CartProvider, useCart } from './cart'
+// Phase 1B-Static Gate 1: About and Cooperation are prerendered at build time
+// and must render synchronously on first paint so hydrateRoot can match the
+// captured static HTML. They are static imports (no Suspense fallback),
+// accepted at the cost of shipping in the main chunk.
+import About from './pages/public/About'
+import Cooperation from './pages/public/Cooperation'
 
 // M2.5.7: route-level code splitting. Each page is a separate chunk so the
 // public showcase and the authenticated portal don't ship in one 1.1MB bundle.
@@ -25,8 +31,8 @@ const AccountPage = lazy(() => import('./pages/Account'))
 const PublicHome = lazy(() => import('./pages/public/PublicHome'))
 const PublicCatalog = lazy(() => import('./pages/public/PublicCatalog'))
 const PublicProductDetail = lazy(() => import('./pages/public/PublicProductDetail'))
-const About = lazy(() => import('./pages/public/About'))
-const Cooperation = lazy(() => import('./pages/public/Cooperation'))
+// About/Cooperation: static imports above (Gate 1). RequestQuote stays lazy
+// until Gate 2 (its form prefill behavior is a later acceptance gate).
 const RequestQuote = lazy(() => import('./pages/public/RequestQuote'))
 
 const PageFallback = (

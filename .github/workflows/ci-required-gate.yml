@@ -105,6 +105,9 @@ jobs:
           POSTGRES_USER: nuotao
           POSTGRES_PASSWORD: nuotao
           POSTGRES_DB: nuotao_test
+          # CI test DB only: trust auth avoids intermittent password-auth failures
+          # from postgres:16 image/runner changes (password auth is not needed for CI).
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-

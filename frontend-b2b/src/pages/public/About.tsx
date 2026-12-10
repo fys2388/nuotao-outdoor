@@ -1,6 +1,8 @@
 import React from 'react'
 import { Card, Typography, Row, Col } from 'antd'
 import PublicLayout, { COLORS } from './PublicLayout'
+import { useSeo } from '../../hooks/useSeo'
+import type { SeoJsonLd } from '../../hooks/useSeo'
 
 const { Title, Text, Paragraph } = Typography
 
@@ -46,10 +48,39 @@ const ABOUT_SECTIONS: { title: string; body: string }[] = [
 ]
 
 export default function About() {
+  // SEO metadata sourced from the verified DTC positioning already on this
+  // page. No invented founding year, factory size, or certification claims.
+  const aboutJsonLd: SeoJsonLd = {
+    '@type': 'Organization',
+    name: 'Nuotao Outdoor',
+    description:
+      'An outdoor equipment brand focused on lightweight camping and hiking gear for retail and wholesale buyers.',
+    url: 'https://nuotaooutdoor.com',
+    address: {
+      '@type': 'PostalAddress',
+      addressLocality: 'Hong Kong',
+    },
+    contactPoint: {
+      '@type': 'ContactPoint',
+      email: 'partners@nuotaooutdoor.com',
+      contactType: 'business',
+    },
+  }
+
+  useSeo(
+    'About Nuotao Outdoor — Lightweight Camping & Hiking Gear',
+    'Nuotao Outdoor supplies lightweight camping and hiking gear to retail and wholesale buyers worldwide. Learn about our brand, products, and how we work with buyers.',
+    undefined,
+    {
+      path: '/about',
+      jsonLd: aboutJsonLd,
+    },
+  )
+
   return (
     <PublicLayout currentPath="/about">
       <div style={{ maxWidth: 1200, margin: '0 auto', padding: '40px 32px' }}>
-        <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 8 }}>
+        <Title level={1} style={{ color: COLORS.charcoal, marginBottom: 8 }}>
           About Nuotao Outdoor
         </Title>
         <Paragraph style={{ color: COLORS.charcoal, fontSize: 16, maxWidth: 760 }}>
