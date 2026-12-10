@@ -31,14 +31,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-
-def _recipients() -> list[str]:
-    raw = (settings.b2b_lead_notify_emails or "").strip()
-    if not raw:
-        return []
-    return [e.strip().lower() for e in raw.split(",") if e.strip()]
-
-
 # M2.5.5 security: the Subject line interpolates visitor-submitted fields
 # (company_name). SMTP headers must never contain CR/LF or NUL/Tab (header
 # injection into Bcc/Cc/To). We strip control chars for the header copy only;
@@ -50,7 +42,7 @@ def _sanitize_subject_field(value: Any, max_len: int = _SUBJECT_MAX_LEN) -> str:
     """Return a header-safe copy of a visitor-submitted field.
 
     - Removes ASCII control chars (C0: \\r \\n \\0 \\t and other < 0x20 / 0x7f)
-      and Unicode C1 control chars (U+0080–U+009F) so they cannot inject extra
+      and Unicode C1 control chars (U+0080-U+009F) so they cannot inject extra
       SMTP headers (Bcc/Cc/To).
     - Preserves legitimate non-ASCII / Unicode company names (only control
       characters are removed, not non-ASCII text or letters/accents).
@@ -60,6 +52,13 @@ def _sanitize_subject_field(value: Any, max_len: int = _SUBJECT_MAX_LEN) -> str:
     text = "" if value is None else str(value)
     cleaned = "".join(ch for ch in text if ord(ch) >= 0x20 and ch != "\x7f" and not (0x80 <= ord(ch) <= 0x9F))
     return cleaned.strip()[:max_len]
+
+
+def _recipients() -> list[str]:
+    raw = (settings.b2b_lead_notify_emails or "").strip()
+    if not raw:
+        return []
+    return [e.strip().lower() for e in raw.split(",") if e.strip()]
 
 
 def _lead_detail_url(lead_id: UUID) -> str:
@@ -84,7 +83,8 @@ async def notify_new_lead(db: AsyncSession, lead) -> dict[str, Any]:
     # Lazy import to avoid a hard dependency cycle at module load.
     from app.services.email_service import get_email_service
 
-    subject = f"[B2B Lead] New enquiry {lead.reference_number} - " f"{_sanitize_subject_field(lead.company_name)}"
+    subject = f"[B2B Lead] New enquiry {lead.reference_number} - {_sanitize_subject_field(lead.company_name)}"
+    subject = subject[:_SUBJECT_MAX_LEN]
     detail_url = _lead_detail_url(lead.id)
     text_content = (
         f"A new B2B enquiry was submitted from the public website.\n\n"

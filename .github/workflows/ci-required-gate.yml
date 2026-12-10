@@ -1,0 +1,284 @@
+# CI Required Gate — unified PR merge gate (P1 aggregate required check).
+#
+# Design source: docs/_audit/P1_MAIN_BRANCH_PROTECTION_DESIGN.md (A1-1, §13-§15,
+# DESIGN CLOSED — ACCEPTED). This single workflow is the ONLY required status
+# check ("CI Required Gate") that the main-branch Ruleset binds to.
+#
+# Why a single aggregate job:
+#   GitHub's native required-check semantics treat success / skipped / neutral
+#   as "passing". A plain required check can therefore be silently satisfied by a
+#   skipped job. The aggregate job below reads needs.<id>.result under
+#   `if: always()` and fails unless EVERY underlying job is exactly `success`,
+#   closing that gap (fail-closed).
+#
+# Fail-closed invariants (R7 §15):
+#   - Any underlying job that is not `success` (failure / skipped / cancelled /
+#     timed_out) => aggregate job fails => merge blocked.
+#   - Aggregate job is simple + short + has its own timeout so it is unlikely to
+#     be cancelled/timed out itself; if it never produces a Check Run, the
+#     required check stays unsatisfied => merge blocked (never silently pass).
+#   - No pull_request_target is used; no github.sha is treated as the binding
+#     head (required check binds to whatever commit GitHub actually requires for
+#     this PR -- we verify that, we do not presuppose it equals PR head SHA).
+#
+# Migration note: during the migration window the three legacy workflows
+# (ci-check.yml, secret-scanning.yml, dependency-review.yml) KEEP RUNNING so the
+# old required checks stay green until the Ruleset is switched. Do NOT remove the
+# legacy pull_request triggers before "CI Required Gate" has produced a real,
+# valid Check Run on a target PR (avoids a merge deadlock).
+
+name: CI Required Gate
+
+on:
+  pull_request:
+    branches: [main]
+
+# Least privilege by default; jobs escalate only what they actually need.
+permissions:
+  contents: read
+
+concurrency:
+  # One gate run per PR head at a time; a superseded commit's result is useless.
+  group: ci-required-gate-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Migrated verbatim from ci-check.yml -> backend
+  # ---------------------------------------------------------------------------
+  backend:
+    name: Backend · syntax + imports + smoke
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    # CI runner has no .env; app.core.security reads JWT_SECRET_KEY at import
+    # time and throws RuntimeError without it, which would fail every import.
+    # Provide CI-only test values (never real production secrets).
+    env:
+      JWT_SECRET_KEY: ${{ secrets.CI_TEST_JWT_KEY }}
+      PII_HMAC_KEY: ${{ secrets.CI_TEST_PII_HMAC_KEY }}
+      PII_ENCRYPTION_KEY: ${{ secrets.CI_TEST_PII_ENC_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Syntax check
+        run: python -m compileall -q app
+      - name: App internal import integrity
+        run: python scripts/check_app_imports.py
+      - name: FastAPI app smoke
+        run: python -c "import app.main as m; assert m.app is not None; assert m.settings is not None; print('SMOKE OK')"
+      - name: Ruff lint
+        run: |
+          ruff check app tests --select F821,F811,E9  # critical: undefined name, redefinition, syntax error
+          ruff check app tests --exit-zero  # full report (non-blocking)
+      - name: Unit tests (SQLite in-memory, no external deps)
+        run: pytest tests/ --ignore=tests/integration -q --no-header -p no:warnings
+      - name: Dependency vulnerability scan
+        run: |
+          pip install pip-audit -q
+          pip-audit --desc on || true
+
+  # ---------------------------------------------------------------------------
+  # Migrated verbatim from ci-check.yml -> postgres-concurrency
+  # ---------------------------------------------------------------------------
+  postgres-concurrency:
+    name: Backend · PostgreSQL dual-connection concurrency
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    # The SQLite job cannot exercise a physical dual-connection row-lock race
+    # (in-memory SQLite has no second writer). This job provisions a real
+    # PostgreSQL service and runs the concurrency approval tests against it.
+    # The concurrency test skips unless TEST_DATABASE_URL points at Postgres,
+    # so this job is where it actually runs.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nuotao
+          POSTGRES_PASSWORD: nuotao
+          POSTGRES_DB: nuotao_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nuotao"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      JWT_SECRET_KEY: ${{ secrets.CI_TEST_JWT_KEY }}
+      PII_HMAC_KEY: ${{ secrets.CI_TEST_PII_HMAC_KEY }}
+      PII_ENCRYPTION_KEY: ${{ secrets.CI_TEST_PII_ENC_KEY }}
+      TEST_DATABASE_URL: postgresql+asyncpg://nuotao:nuotao@localhost:5432/nuotao_test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Wait for PostgreSQL
+        run: |
+          for i in $(seq 1 30); do
+            if pg_isready -h localhost -p 5432 -U nuotao; then echo "postgres ready"; break; fi
+            sleep 2
+          done
+      - name: Provision isolated migration database
+        # The migration round-trip must NOT share a database with the concurrency
+        # tests: both create the full schema from alembic base, so sharing one DB
+        # makes the second run hit DuplicateTableError. Give the migration test
+        # its own throwaway database.
+        run: |
+          PGPASSWORD=nuotao psql -h localhost -p 5432 -U nuotao -d nuotao_test \
+            -c "CREATE DATABASE nuotao_mig OWNER nuotao;"
+      - name: Dual-connection concurrent approval tests (real row locks)
+        run: pytest tests/test_concurrency_approval_postgres.py -q --no-header -p no:warnings
+      - name: Alembic migration upgrade/downgrade round-trip (real PostgreSQL)
+        env:
+          TEST_DATABASE_URL: postgresql+asyncpg://nuotao:nuotao@localhost:5432/nuotao_mig
+        run: pytest tests/test_m420_t05_pg_migration.py -q --no-header -p no:warnings
+
+  # ---------------------------------------------------------------------------
+  # Migrated verbatim from ci-check.yml -> frontend
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Frontend · build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: npm audit (high+ critical)
+        run: npm audit --audit-level=high || true
+
+  # ---------------------------------------------------------------------------
+  # Migrated from secret-scanning.yml -> gitleaks (diff mode only).
+  # Fixed job name (no matrix) so the required check binds to a stable name.
+  # security-events: write is required only if gitleaks uploads SARIF; verified
+  # at implementation time (P1 design §14.6). trufflehog step is main-push-only
+  # upstream and is intentionally NOT carried into the PR gate.
+  # ---------------------------------------------------------------------------
+  gitleaks-diff:
+    name: gitleaks (diff)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up JDK (trufflehog)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Run gitleaks on new changes
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          target: diff
+
+  # ---------------------------------------------------------------------------
+  # Migrated from dependency-review.yml -> dependency-review
+  # pull-requests: read added per P1 design §14.6 (action reads PR metadata).
+  # ---------------------------------------------------------------------------
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Dependency Review
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: always
+
+  # ---------------------------------------------------------------------------
+  # THE AGGREGATE REQUIRED CHECK. This job's Check Run is what the main-branch
+  # Ruleset binds to as the single required status check ("CI Required Gate").
+  # ---------------------------------------------------------------------------
+  ci-required-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    needs:
+      - backend
+      - postgres-concurrency
+      - frontend
+      - gitleaks-diff
+      - dependency-review
+    # ALWAYS run, even if an upstream job failed/skipped/was cancelled, so this
+    # job always produces a Check Run with a definitive conclusion.
+    if: always()
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Verify PR context
+        # Guard the gate to PRs targeting main. This is a cheap local check.
+        # NOTE: we intentionally do NOT assert Check Run head_sha == PR head SHA.
+        # GitHub binds the required check to the commit it actually requires for
+        # this PR (possibly the test merge commit). We verify via API at
+        # acceptance time (P1 design §14.1/§15), never presuppose it here.
+        run: |
+          echo "event_name=${{ github.event_name }}"
+          echo "base_ref=${{ github.event.pull_request.base.ref }}"
+          echo "head_sha=${{ github.event.pull_request.head.sha }}"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "::error::CI Required Gate must run on pull_request events only."
+            exit 1
+          fi
+          if [ "${{ github.event.pull_request.base.ref }}" != "main" ]; then
+            echo "::error::CI Required Gate only gates PRs targeting main."
+            exit 1
+          fi
+      - name: Fail unless every required job succeeded
+        # Success-only aggregation. skipped/neutral/cancelled/timed_out all fail.
+        run: |
+          set -u
+          echo "backend=${{ needs.backend.result }}"
+          echo "postgres-concurrency=${{ needs.postgres-concurrency.result }}"
+          echo "frontend=${{ needs.frontend.result }}"
+          echo "gitleaks-diff=${{ needs.gitleaks-diff.result }}"
+          echo "dependency-review=${{ needs.dependency-review.result }}"
+          fail=0
+          for r in \
+            "${{ needs.backend.result }}" \
+            "${{ needs.postgres-concurrency.result }}" \
+            "${{ needs.frontend.result }}" \
+            "${{ needs.gitleaks-diff.result }}" \
+            "${{ needs.dependency-review.result }}"; do
+            if [ "$r" != "success" ]; then
+              echo "::error::Required CI job did not succeed (got '$r'). Merge blocked."
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::CI Required Gate FAILED: one or more required jobs are not 'success'."
+            exit 1
+          fi
+          echo "CI Required Gate PASSED: all required jobs succeeded."

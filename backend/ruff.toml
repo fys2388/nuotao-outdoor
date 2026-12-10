@@ -43,6 +43,13 @@ ignore = [
     "TC001",  # typing-only first-party import (false positives)
     "UP017",  # datetime.timezone.utc (keep for compatibility)
     "F541",  # f-string missing placeholders (false positives)
+    # 本项目为中文项目：注释、文档字符串、面向中文用户的字符串中大量使用全角标点
+    # （，：（）；：），这是中文排版的正常用法，不是缺陷。RUF001/RUF002/RUF003
+    # 会把这些全角标点误报为"歧义 Unicode 字符"，在全仓库产生数百条噪音告警，
+    # 与项目 AGENTS.md 的中文注释约定直接冲突。仅忽略这三条，不扩大其他 Lint 范围。
+    "RUF001",  # ambiguous fullwidth comma/colon in string（中文字符串全角标点）
+    "RUF002",  # ambiguous fullwidth punctuation in docstring（中文文档字符串全角标点）
+    "RUF003",  # ambiguous fullwidth punctuation in comment（中文注释全角标点）
 ]
 
 # 排除的目录
