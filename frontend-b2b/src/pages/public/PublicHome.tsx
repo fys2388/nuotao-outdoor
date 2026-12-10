@@ -367,15 +367,41 @@ export default function PublicHome() {
                 continuity — not dependent on a single origin.
               </Paragraph>
               <Row gutter={[16, 16]}>
-                {['China', 'Vietnam', 'Cambodia'].map((country) => (
-                  <Col xs={24} sm={8} key={country}>
-                    <Card style={{ height: '100%', textAlign: 'center' }}>
-                      <Title level={3} style={{ color: COLORS.forest, marginTop: 8 }}>
-                        {country} Factory
+                {[
+                  {
+                    country: 'China',
+                    focus: 'Product Development & Supply Chain',
+                    img: 'https://images.unsplash.com/photo-1581091226825-a6a2a5aee158?auto=format&fit=crop&w=600',
+                  },
+                  {
+                    country: 'Vietnam',
+                    focus: 'Manufacturing & Production',
+                    img: 'https://images.unsplash.com/photo-1565043676747-b11f11e39b90?auto=format&fit=crop&w=600',
+                  },
+                  {
+                    country: 'Cambodia',
+                    focus: 'Alternative Sourcing Options',
+                    img: 'https://images.unsplash.com/photo-1553413077-190dd306871c?auto=format&fit=crop&w=600',
+                  },
+                ].map((f) => (
+                  <Col xs={24} sm={8} key={f.country}>
+                    <Card
+                      hoverable
+                      cover={
+                        <div style={{ height: 200, overflow: 'hidden' }}>
+                          <img
+                            src={f.img}
+                            alt={`${f.country} Factory`}
+                            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                          />
+                        </div>
+                      }
+                      style={{ height: '100%' }}
+                    >
+                      <Title level={3} style={{ color: COLORS.forest, marginTop: 0 }}>
+                        {f.country} Factory
                       </Title>
-                      <Text style={{ color: COLORS.charcoal }}>
-                        Production base supporting diversified sourcing for global buyers.
-                      </Text>
+                      <Text style={{ color: COLORS.charcoal }}>{f.focus}</Text>
                     </Card>
                   </Col>
                 ))}
