@@ -213,10 +213,11 @@ export default function PublicHome() {
                   </span>
                 </div>
                 <Row gutter={[16, 16]}>
-                  {featured.map((product) => {
+                  {featured.map((product, idx) => {
                     const cleanDescription = product.description
                       ? stripHtml(product.description).slice(0, 90) + (stripHtml(product.description).length > 90 ? '…' : '')
                       : ''
+                    const productCode = `NTO-${String(idx + 1).padStart(3, '0')}`
                     return (
                       <Col xs={24} sm={12} md={8} lg={6} key={product.slug}>
                         <Card
@@ -256,6 +257,9 @@ export default function PublicHome() {
                                   </Text>
                                 )}
                                 <Text style={{ display: 'block', marginBottom: 8 }}>{cleanDescription}</Text>
+                                <Text type="secondary" style={{ display: 'block', fontSize: 12 }}>
+                                  Product Code: {productCode}
+                                </Text>
                                 <Text type="secondary" style={{ display: 'block', fontSize: 12 }}>
                                   Supply Type: Wholesale / OEM
                                 </Text>
