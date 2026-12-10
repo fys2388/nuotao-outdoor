@@ -51,6 +51,23 @@ const TESTIMONIALS: { quote: string; buyer: string; role: string; market: string
   },
 ]
 
+// OEM/ODM customization capabilities (structural — reflects sourcing coordination scope)
+const OEM_CAPABILITIES: { title: string; description: string }[] = [
+  { title: 'Logo Customization', description: 'Your brand logo applied to products and packaging.' },
+  { title: 'Material Selection', description: 'Choose materials that fit your market and price point.' },
+  { title: 'Color Customization', description: 'Product and packaging colors matched to your brand.' },
+  { title: 'Size & Specification', description: 'Sizes and specifications adjusted to your requirements.' },
+  { title: 'Custom Packaging', description: 'Packaging designed around your brand and retail needs.' },
+  { title: 'Product Development', description: 'Support from concept and sampling through production.' },
+]
+
+const OEM_PROCESS: { step: string; label: string }[] = [
+  { step: '01', label: 'Submit Your Idea' },
+  { step: '02', label: 'Design & Sampling' },
+  { step: '03', label: 'Sample Approval' },
+  { step: '04', label: 'Bulk Production' },
+]
+
 export default function PublicHome() {
   const [categories, setCategories] = useState<PublicCategory[]>([])
   const [featured, setFeatured] = useState<PublicProduct[]>([])
@@ -59,7 +76,7 @@ export default function PublicHome() {
 
   useSeo(
     'Nuotao Outdoor — OEM/ODM Outdoor Gear Manufacturer & Wholesale Sourcing',
-    'OEM/ODM camping and hiking gear manufacturer for retailers, distributors, and brand owners. Browse the catalogue and request wholesale pricing.',
+    'OEM/ODM camping and hiking gear for retailers, distributors, and brand owners. Browse the catalogue and request wholesale pricing.',
   )
 
   useEffect(() => {
@@ -89,18 +106,19 @@ export default function PublicHome() {
 
   return (
     <PublicLayout currentPath="/">
-      {/* Hero — OEM/ODM manufacturer positioning (Homful-style) */}
+      {/* Hero — OEM/ODM manufacturer positioning */}
       <div style={{ background: COLORS.forest, color: '#FFFFFF', padding: '72px 32px' }}>
         <div style={{ maxWidth: 1200, margin: '0 auto' }}>
           <Paragraph style={{ color: '#CFE0D3', fontSize: 14, letterSpacing: 1.5, marginBottom: 8, textTransform: 'uppercase' }}>
-            OEM / ODM Outdoor Equipment Manufacturer
+            Wholesale · OEM · ODM · Global Sourcing
           </Paragraph>
           <Title level={1} style={{ color: '#FFFFFF', marginBottom: 16, fontSize: 40 }}>
-            Outdoor Gear Wholesale &amp; Product Sourcing
+            Outdoor Gear Wholesale &amp; OEM/ODM Solutions
           </Title>
-          <Paragraph style={{ color: '#E4EDE6', fontSize: 18, maxWidth: 720, marginBottom: 32 }}>
-            Practical camping and hiking products for retailers, distributors, and brand owners.
-            Explore our range and discuss sourcing opportunities with Nuotao Outdoor.
+          <Paragraph style={{ color: '#E4EDE6', fontSize: 18, maxWidth: 680, marginBottom: 32 }}>
+            Source practical outdoor equipment for your business. Explore wholesale products,
+            private-label customization, and flexible sourcing solutions for global distributors
+            and retailers.
           </Paragraph>
           <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
             <Button
@@ -122,6 +140,9 @@ export default function PublicHome() {
             >
               Explore Products
             </Button>
+          </div>
+          <div style={{ marginTop: 28, fontSize: 13, color: '#CFE0D3', letterSpacing: 0.5 }}>
+            Wholesale Supply &nbsp;|&nbsp; Private Label Options &nbsp;|&nbsp; Global Sourcing
           </div>
         </div>
       </div>
@@ -170,7 +191,7 @@ export default function PublicHome() {
               </section>
             )}
 
-            {/* Featured products — description uses stripHtml to avoid raw <p>/<h2> leaking */}
+            {/* Featured products — B2B procurement cards (no public pricing; guide to enquire) */}
             {featured.length > 0 && (
               <section style={{ marginBottom: 56 }}>
                 <div
@@ -234,7 +255,13 @@ export default function PublicHome() {
                                     {product.category}
                                   </Text>
                                 )}
-                                <Text style={{ display: 'block', marginBottom: 12 }}>{cleanDescription}</Text>
+                                <Text style={{ display: 'block', marginBottom: 8 }}>{cleanDescription}</Text>
+                                <Text type="secondary" style={{ display: 'block', fontSize: 12 }}>
+                                  Supply Type: Wholesale / OEM
+                                </Text>
+                                <Text type="secondary" style={{ display: 'block', fontSize: 12, marginBottom: 12 }}>
+                                  MOQ: Request Details
+                                </Text>
                               </>
                             }
                           />
@@ -261,6 +288,56 @@ export default function PublicHome() {
               </section>
             )}
 
+            {/* OEM/ODM Customization & Sourcing (dedicated section — ChatGPT P0-3) */}
+            <section style={{ marginBottom: 56 }}>
+              <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 8 }}>
+                Customization &amp; Sourcing Solutions
+              </Title>
+              <Paragraph style={{ color: COLORS.charcoal, fontSize: 16, maxWidth: 820, marginBottom: 32 }}>
+                We coordinate customization and sourcing across product selection, branding, and
+                production — supporting retailers, distributors, and brand owners.
+              </Paragraph>
+              <Row gutter={[16, 16]}>
+                {OEM_CAPABILITIES.map((cap) => (
+                  <Col xs={24} sm={12} md={8} key={cap.title}>
+                    <Card style={{ height: '100%' }}>
+                      <Title level={4} style={{ color: COLORS.forest, marginTop: 0 }}>
+                        {cap.title}
+                      </Title>
+                      <Text style={{ color: COLORS.charcoal }}>{cap.description}</Text>
+                    </Card>
+                  </Col>
+                ))}
+              </Row>
+              {/* 4-step process */}
+              <div style={{ marginTop: 32, display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'center' }}>
+                {OEM_PROCESS.map((p, i) => (
+                  <React.Fragment key={p.step}>
+                    <div style={{ textAlign: 'center', minWidth: 160 }}>
+                      <div style={{ fontSize: 28, fontWeight: 700, color: COLORS.forest }}>{p.step}</div>
+                      <div style={{ fontSize: 14, color: COLORS.charcoal }}>{p.label}</div>
+                    </div>
+                    {i < OEM_PROCESS.length - 1 && (
+                      <div style={{ fontSize: 20, color: COLORS.orange }}>→</div>
+                    )}
+                  </React.Fragment>
+                ))}
+              </div>
+              <Button
+                size="large"
+                onClick={() => navigate('/request-a-quote')}
+                style={{
+                  background: COLORS.orange,
+                  borderColor: COLORS.orange,
+                  color: '#FFFFFF',
+                  fontWeight: 600,
+                  marginTop: 32,
+                }}
+              >
+                Discuss Your Custom Project
+              </Button>
+            </section>
+
             {/* Why work with Nuotao */}
             <section style={{ marginBottom: 56 }}>
               <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 24 }}>
@@ -280,14 +357,14 @@ export default function PublicHome() {
               </Row>
             </section>
 
-            {/* Global Manufacturing Network — tariff diversification (Homful-style) */}
+            {/* Global Manufacturing Network */}
             <section style={{ marginBottom: 56 }}>
               <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 8 }}>
                 Global Manufacturing Network
               </Title>
               <Paragraph style={{ color: COLORS.charcoal, fontSize: 16, maxWidth: 820, marginBottom: 24 }}>
-                Multiple production bases give buyers flexible, tariff-friendly sourcing options and
-                supply continuity — not dependent on a single origin.
+                Multiple production bases give buyers flexible sourcing options and supply
+                continuity — not dependent on a single origin.
               </Paragraph>
               <Row gutter={[16, 16]}>
                 {['China', 'Vietnam', 'Cambodia'].map((country) => (
@@ -297,8 +374,7 @@ export default function PublicHome() {
                         {country} Factory
                       </Title>
                       <Text style={{ color: COLORS.charcoal }}>
-                        Production base supporting diversified, tariff-friendly sourcing for global
-                        buyers.
+                        Production base supporting diversified sourcing for global buyers.
                       </Text>
                     </Card>
                   </Col>
@@ -306,7 +382,7 @@ export default function PublicHome() {
               </Row>
             </section>
 
-            {/* Quality & Certifications (Homful-style) */}
+            {/* Quality & Certifications */}
             <section style={{ marginBottom: 56 }}>
               <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 8 }}>
                 Quality &amp; Certifications
@@ -333,7 +409,7 @@ export default function PublicHome() {
               </Row>
             </section>
 
-            {/* Customer testimonials (Homful-style social proof) */}
+            {/* Customer testimonials */}
             <section style={{ marginBottom: 56 }}>
               <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 24 }}>
                 What Our Global Partners Say
