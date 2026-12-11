@@ -31,24 +31,24 @@ const WHY_POINTS: { title: string; description: string }[] = [
   },
 ]
 
-const TESTIMONIALS: { quote: string; buyer: string; role: string; market: string }[] = [
+// Target buyer profiles (Who We Serve). These describe the B2B customer types
+// Nuotao aims to serve — NOT existing clients. No fabricated quotes, names,
+// logos, case studies, or geographic attributions without a verifiable source.
+const WHO_WE_SERVE: { title: string; description: string }[] = [
   {
-    quote: 'Reliable quality across our bulk orders, and the team responded quickly to every enquiry.',
-    buyer: 'Outdoor Products Distributor',
-    role: 'Distributor',
-    market: 'Europe',
+    title: 'Outdoor Products Distributors',
+    description:
+      'Distributors building a reliable outdoor range and looking for a responsive OEM/ODM sourcing partner.',
   },
   {
-    quote: 'Practical designs at factory-direct pricing. Our customers kept coming back for these.',
-    buyer: 'Camping Gear Wholesaler',
-    role: 'Wholesaler',
-    market: 'Australia',
+    title: 'Camping Gear Wholesalers',
+    description:
+      'Wholesalers supplying camping and hiking retailers who need practical products at competitive pricing.',
   },
   {
-    quote: 'A smooth sourcing experience from first enquiry to repeat orders. They understand retail needs.',
-    buyer: 'RV & Outdoor Retailer',
-    role: 'Retailer',
-    market: 'United States',
+    title: 'RV & Outdoor Retailers',
+    description:
+      'Retailers serving RV, camping, and outdoor customers who want dependable, everyday-use gear.',
   },
 ]
 
@@ -179,7 +179,7 @@ export default function PublicHome() {
                         onClick={() => navigate(`/products?category=${encodeURIComponent(cat.slug)}`)}
                         style={{ height: '100%' }}
                       >
-                        <Title level={4} style={{ margin: 0, color: COLORS.forest }}>
+                        <Title level={4} style={{ margin: 0, color: COLORS.charcoal }}>
                           {cat.name}
                         </Title>
                         <Text type="secondary">
@@ -279,9 +279,9 @@ export default function PublicHome() {
                               navigate(`/request-a-quote?product=${encodeURIComponent(product.slug)}`)
                             }
                             style={{
-                              background: COLORS.forest,
-                              borderColor: COLORS.forest,
-                              color: '#FFFFFF',
+                              background: 'transparent',
+                              borderColor: COLORS.charcoal,
+                              color: COLORS.charcoal,
                               fontWeight: 600,
                             }}
                           >
@@ -308,7 +308,7 @@ export default function PublicHome() {
                 {OEM_CAPABILITIES.map((cap) => (
                   <Col xs={24} sm={12} md={8} key={cap.title}>
                     <Card style={{ height: '100%' }}>
-                      <Title level={4} style={{ color: COLORS.forest, marginTop: 0 }}>
+                      <Title level={4} style={{ color: COLORS.charcoal, marginTop: 0 }}>
                         {cap.title}
                       </Title>
                       <Text style={{ color: COLORS.charcoal }}>{cap.description}</Text>
@@ -321,7 +321,7 @@ export default function PublicHome() {
                 {OEM_PROCESS.map((p, i) => (
                   <React.Fragment key={p.step}>
                     <div style={{ textAlign: 'center', minWidth: 160 }}>
-                      <div style={{ fontSize: 28, fontWeight: 700, color: COLORS.forest }}>{p.step}</div>
+                      <div style={{ fontSize: 28, fontWeight: 700, color: COLORS.orange }}>{p.step}</div>
                       <div style={{ fontSize: 14, color: COLORS.charcoal }}>{p.label}</div>
                     </div>
                     {i < OEM_PROCESS.length - 1 && (
@@ -354,7 +354,7 @@ export default function PublicHome() {
                 {WHY_POINTS.map((point) => (
                   <Col xs={24} sm={12} md={6} key={point.title}>
                     <Card style={{ height: '100%' }}>
-                      <Title level={4} style={{ color: COLORS.forest, marginTop: 0 }}>
+                      <Title level={4} style={{ color: COLORS.charcoal, marginTop: 0 }}>
                         {point.title}
                       </Title>
                       <Text style={{ color: COLORS.charcoal }}>{point.description}</Text>
@@ -364,55 +364,59 @@ export default function PublicHome() {
               </Row>
             </section>
 
-            {/* Global Manufacturing Network */}
+            {/* Manufacturing & Sourcing Capabilities (neutral — no unverified factory/location claims) */}
             <section style={{ marginBottom: 56 }}>
               <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 8 }}>
-                Global Manufacturing Network
+                Manufacturing &amp; Sourcing Capabilities
               </Title>
               <Paragraph style={{ color: COLORS.charcoal, fontSize: 16, maxWidth: 820, marginBottom: 24 }}>
-                Multiple production bases give buyers flexible sourcing options and supply
-                continuity — not dependent on a single origin.
+                We coordinate product development, manufacturing, and quality inspection so buyers
+                get a dependable OEM/ODM sourcing experience — from concept through shipment.
               </Paragraph>
               <Row gutter={[16, 16]}>
                 {[
                   {
-                    country: 'China',
-                    focus: 'Product Development & Supply Chain',
+                    title: 'Product Development',
+                    desc: 'From concept and drawings to prototyping and sampling, built to your specifications.',
                     img: 'https://images.unsplash.com/photo-1581091226825-a6a2a5aee158?auto=format&fit=crop&w=600',
                   },
                   {
-                    country: 'Vietnam',
-                    focus: 'Manufacturing & Production',
+                    title: 'Manufacturing Coordination',
+                    desc: 'We coordinate production across vetted manufacturing partners to match your volume and timeline.',
                     img: 'https://images.unsplash.com/photo-1565043676747-b11f11e39b90?auto=format&fit=crop&w=600',
                   },
                   {
-                    country: 'Cambodia',
-                    focus: 'Alternative Sourcing Options',
+                    title: 'Quality Inspection',
+                    desc: 'In-line and final inspection plus material and performance testing before shipment.',
                     img: 'https://images.unsplash.com/photo-1553413077-190dd306871c?auto=format&fit=crop&w=600',
                   },
                 ].map((f) => (
-                  <Col xs={24} sm={8} key={f.country}>
+                  <Col xs={24} sm={8} key={f.title}>
                     <Card
                       hoverable
                       cover={
                         <div style={{ height: 200, overflow: 'hidden' }}>
                           <img
                             src={f.img}
-                            alt={`${f.country} Factory`}
+                            alt={`Illustrative manufacturing imagery — ${f.title}`}
                             style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                           />
                         </div>
                       }
                       style={{ height: '100%' }}
                     >
-                      <Title level={3} style={{ color: COLORS.forest, marginTop: 0 }}>
-                        {f.country} Factory
+                      <Title level={3} style={{ color: COLORS.charcoal, marginTop: 0 }}>
+                        {f.title}
                       </Title>
-                      <Text style={{ color: COLORS.charcoal }}>{f.focus}</Text>
+                      <Text style={{ color: COLORS.charcoal }}>{f.desc}</Text>
                     </Card>
                   </Col>
                 ))}
               </Row>
+              <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12 }}>
+                Imagery shown is illustrative manufacturing imagery and does not depict specific
+                Nuotao-owned or partner facilities.
+              </Paragraph>
             </section>
 
             {/* Quality & Certifications */}
@@ -432,7 +436,7 @@ export default function PublicHome() {
                 ].map((item) => (
                   <Col xs={24} sm={8} key={item.title}>
                     <Card style={{ height: '100%' }}>
-                      <Title level={4} style={{ color: COLORS.forest, marginTop: 0 }}>
+                      <Title level={4} style={{ color: COLORS.charcoal, marginTop: 0 }}>
                         {item.title}
                       </Title>
                       <Text style={{ color: COLORS.charcoal }}>{item.desc}</Text>
@@ -442,24 +446,23 @@ export default function PublicHome() {
               </Row>
             </section>
 
-            {/* Customer testimonials */}
+            {/* Who We Serve — target buyer profiles (not existing-client testimonials) */}
             <section style={{ marginBottom: 56 }}>
-              <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 24 }}>
-                What Our Global Partners Say
+              <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 8 }}>
+                Who We Serve
               </Title>
+              <Paragraph style={{ color: COLORS.charcoal, fontSize: 16, maxWidth: 820, marginBottom: 24 }}>
+                We work with B2B buyers across the outdoor category. These are the customer types
+                we are built to support.
+              </Paragraph>
               <Row gutter={[16, 16]}>
-                {TESTIMONIALS.map((t) => (
-                  <Col xs={24} sm={8} key={t.buyer}>
+                {WHO_WE_SERVE.map((p) => (
+                  <Col xs={24} sm={8} key={p.title}>
                     <Card style={{ height: '100%' }}>
-                      <Paragraph style={{ color: COLORS.charcoal, fontStyle: 'italic', fontSize: 15 }}>
-                        “{t.quote}”
-                      </Paragraph>
-                      <Text strong style={{ color: COLORS.forest, display: 'block' }}>
-                        {t.buyer}
-                      </Text>
-                      <Text type="secondary">
-                        {t.role} | {t.market}
-                      </Text>
+                      <Title level={4} style={{ color: COLORS.charcoal, marginTop: 0 }}>
+                        {p.title}
+                      </Title>
+                      <Text style={{ color: COLORS.charcoal }}>{p.description}</Text>
                     </Card>
                   </Col>
                 ))}
@@ -469,13 +472,17 @@ export default function PublicHome() {
             {/* Business cooperation */}
             <section>
               <Card
-                style={{ background: COLORS.forest, border: 'none' }}
+                style={{
+                  background: COLORS.white,
+                  border: 'none',
+                  borderLeft: `6px solid ${COLORS.forest}`,
+                }}
                 bodyStyle={{ padding: '40px 32px' }}
               >
-                <Title level={2} style={{ color: '#FFFFFF', marginTop: 0 }}>
+                <Title level={2} style={{ color: COLORS.charcoal, marginTop: 0 }}>
                   Business Cooperation
                 </Title>
-                <Paragraph style={{ color: '#E4EDE6', fontSize: 16, maxWidth: 720 }}>
+                <Paragraph style={{ color: COLORS.charcoal, fontSize: 16, maxWidth: 720 }}>
                   We collaborate with retailers, distributors, and e-commerce sellers looking for
                   reliable outdoor product supply. Tell us about your business and the products you
                   are interested in, and we will discuss how we can support your sourcing needs.
@@ -483,7 +490,7 @@ export default function PublicHome() {
                 <Button
                   size="large"
                   onClick={() => navigate('/request-a-quote')}
-                  style={{ background: COLORS.orange, borderColor: COLORS.orange, fontWeight: 600 }}
+                  style={{ background: COLORS.forest, borderColor: COLORS.forest, color: '#FFFFFF', fontWeight: 600 }}
                 >
                   Contact Us / Send an Enquiry
                 </Button>
