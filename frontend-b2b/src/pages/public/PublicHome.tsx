@@ -69,6 +69,23 @@ const OEM_PROCESS: { step: string; label: string }[] = [
   { step: '04', label: 'Bulk Production' },
 ]
 
+// Curated outdoor photography for category tiles (Unsplash, project-approved source).
+// Assigned to categories by index so every category gets a real image without
+// hardcoding per-slug entries (new categories simply wrap around the pool).
+const CATEGORY_IMAGES: string[] = [
+  'https://images.unsplash.com/photo-1504280390367-361c6d9f38f4?auto=format&fit=crop&w=600', // camping tent dusk
+  'https://images.unsplash.com/photo-1478131143081-80b7c9ad71b1?auto=format&fit=crop&w=600', // backpack hiking
+  'https://images.unsplash.com/photo-1537905569824-d89f14a34740?auto=format&fit=crop&w=600', // camping chairs
+  'https://images.unsplash.com/photo-1471193945509-9ad06e7e11b7?auto=format&fit=crop&w=600', // lantern light
+  'https://images.unsplash.com/photo-1510318449987-b8bd353da0f4?auto=format&fit=crop&w=600', // cooking outdoors
+  'https://images.unsplash.com/photo-1502680390469-be75c86b636f?auto=format&fit=crop&w=600', // mountain trek
+  'https://images.unsplash.com/photo-1445308394789-88864c7a71f5?auto=format&fit=crop&w=600', // sleeping bag
+  'https://images.unsplash.com/photo-1526401482262-7a98bbadf6bb?auto=format&fit=crop&w=600', // water bottle
+  'https://images.unsplash.com/photo-1551632811-561732d1e306?auto=format&fit=crop&w=600', // hiking trail
+  'https://images.unsplash.com/photo-1487730116645-72489c48bd9e?auto=format&fit=crop&w=600', // gear flatlay
+]
+
+
 export default function PublicHome() {
   const [categories, setCategories] = useState<PublicCategory[]>([])
   const [featured, setFeatured] = useState<PublicProduct[]>([])
@@ -174,29 +191,66 @@ export default function PublicHome() {
           </div>
         ) : (
           <>
-            {/* Product categories */}
+            {/* Product categories — image tiles */}
             {categories.length > 0 && (
-              <section style={{ marginBottom: 56 }}>
-                <Title level={2} style={{ color: COLORS.charcoal, marginBottom: 24 }}>
-                  Product Categories
-                </Title>
+              <section style={{ marginBottom: 64 }}>
+                <div style={{ marginBottom: 28 }}>
+                  <div style={{ width: 48, height: 4, background: COLORS.orange, marginBottom: 16, borderRadius: 2 }} />
+                  <Title level={2} style={{ color: COLORS.charcoal, margin: 0, marginBottom: 8 }}>
+                    Product Categories
+                  </Title>
+                  <Paragraph style={{ color: COLORS.charcoal, fontSize: 16, maxWidth: 680, margin: 0 }}>
+                    A focused range of practical camping and hiking gear, organized for fast
+                    wholesale sourcing.
+                  </Paragraph>
+                </div>
                 <Row gutter={[16, 16]}>
-                  {categories.map((cat) => (
-                    <Col xs={24} sm={12} md={8} lg={6} key={cat.slug}>
-                      <Card
-                        hoverable
-                        onClick={() => navigate(`/products?category=${encodeURIComponent(cat.slug)}`)}
-                        style={{ height: '100%' }}
-                      >
-                        <Title level={4} style={{ margin: 0, color: COLORS.charcoal }}>
-                          {cat.name}
-                        </Title>
-                        <Text type="secondary">
-                          {cat.product_count} product{cat.product_count === 1 ? '' : 's'}
-                        </Text>
-                      </Card>
-                    </Col>
-                  ))}
+                  {categories.map((cat, idx) => {
+                    const img = CATEGORY_IMAGES[idx % CATEGORY_IMAGES.length]
+                    return (
+                      <Col xs={24} sm={12} md={8} lg={6} key={cat.slug}>
+                        <div
+                          onClick={() => navigate(`/products?category=${encodeURIComponent(cat.slug)}`)}
+                          style={{
+                            position: 'relative',
+                            height: 220,
+                            borderRadius: 8,
+                            overflow: 'hidden',
+                            cursor: 'pointer',
+                            backgroundImage: `linear-gradient(180deg, rgba(31,41,51,0.08) 0%, rgba(31,41,51,0.72) 100%), url('${img}')`,
+                            backgroundSize: 'cover',
+                            backgroundPosition: 'center',
+                            transition: 'transform 0.3s ease, box-shadow 0.3s ease',
+                          }}
+                          onMouseEnter={(e) => {
+                            e.currentTarget.style.transform = 'translateY(-4px)'
+                            e.currentTarget.style.boxShadow = '0 12px 24px rgba(31,41,51,0.18)'
+                          }}
+                          onMouseLeave={(e) => {
+                            e.currentTarget.style.transform = 'none'
+                            e.currentTarget.style.boxShadow = 'none'
+                          }}
+                        >
+                          <div
+                            style={{
+                              position: 'absolute',
+                              left: 16,
+                              right: 16,
+                              bottom: 16,
+                              color: '#FFFFFF',
+                            }}
+                          >
+                            <Title level={4} style={{ color: '#FFFFFF', margin: 0, marginBottom: 4 }}>
+                              {cat.name}
+                            </Title>
+                            <Text style={{ color: '#DCE3EA', fontSize: 13 }}>
+                              {cat.product_count} product{cat.product_count === 1 ? '' : 's'}
+                            </Text>
+                          </div>
+                        </div>
+                      </Col>
+                    )
+                  })}
                 </Row>
               </section>
             )}
