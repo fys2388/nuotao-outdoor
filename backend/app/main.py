@@ -282,9 +282,11 @@ async def _inject_trace_id_into_body(response: Response, trace_id: str) -> Respo
     ``call_next`` returns a *streaming* response whose body is not yet buffered,
     so we must consume the body iterator, parse the JSON, inject ``trace_id`` and
     rebuild the response. Only ``application/json`` responses are touched; HTML,
-    file and streaming responses pass through unchanged. Existing body fields are
-    preserved and ``trace_id`` is only added when absent, so current API clients
-    are unaffected.
+    file and streaming responses pass through unchanged. Because consuming the
+    iterator exhausts it, the body is ALWAYS rebuilt from the buffered bytes —
+    otherwise non-dict JSON bodies (e.g. top-level lists) would come back empty.
+    Existing body fields are preserved and ``trace_id`` is only added to objects
+    when absent, so current API clients are unaffected.
     """
     content_type = response.headers.get("content-type", "")
     if "application/json" not in content_type:
@@ -294,16 +296,18 @@ async def _inject_trace_id_into_body(response: Response, trace_id: str) -> Respo
     async for chunk in response.body_iterator:
         raw += chunk
 
+    payload: object
     try:
         payload = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
-        # Not a JSON object body (e.g. empty or malformed) — pass through.
-        return response
-    if not isinstance(payload, dict):
-        return response
+        payload = None  # malformed/empty body — rebuild as-is below
 
-    payload.setdefault("trace_id", trace_id)
-    new_body = json.dumps(payload).encode("utf-8")
+    if isinstance(payload, dict):
+        payload.setdefault("trace_id", trace_id)
+        new_body = json.dumps(payload).encode("utf-8")
+    else:
+        # Top-level list / scalar / malformed JSON — pass through untouched.
+        new_body = raw
 
     rebuilt = Response(
         content=new_body,
