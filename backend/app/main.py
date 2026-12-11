@@ -272,11 +272,18 @@ async def trace_middleware(request: Request, call_next) -> Response:
     finally:
         reset_trace_id(token)
     response.headers[TRACE_ID_HEADER] = trace_id
-    response = await _inject_trace_id_into_body(response, trace_id)
+    response = await _inject_trace_id_into_body(response, request, trace_id)
     return response
 
 
-async def _inject_trace_id_into_body(response: Response, trace_id: str) -> Response:
+# Liveness/readiness probes have a strict, stable body contract that load
+# balancers and monitors parse. Never inject trace_id into them.
+_TRACE_BODY_SKIP_PATHS = frozenset({"/api/v1/healthz", "/api/v1/readyz"})
+
+
+async def _inject_trace_id_into_body(
+    response: Response, request: Request, trace_id: str
+) -> Response:
     """Inject ``trace_id`` into a JSON response body (idempotent).
 
     ``call_next`` returns a *streaming* response whose body is not yet buffered,
@@ -287,7 +294,13 @@ async def _inject_trace_id_into_body(response: Response, trace_id: str) -> Respo
     otherwise non-dict JSON bodies (e.g. top-level lists) would come back empty.
     Existing body fields are preserved and ``trace_id`` is only added to objects
     when absent, so current API clients are unaffected.
+
+    Health/readiness probes are excluded: their minimal body (``{"status": ...}``)
+    is a stable contract consumed by load balancers and monitors.
     """
+    if request.url.path in _TRACE_BODY_SKIP_PATHS:
+        return response
+
     content_type = response.headers.get("content-type", "")
     if "application/json" not in content_type:
         return response
