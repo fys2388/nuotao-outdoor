@@ -58,6 +58,16 @@ export function htmlToBlocks(html: string): DescriptionBlock[] {
     const text = decodeEntities(trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')).trim()
     if (!text) continue
 
+    // 连字符列表：纯文本 "- item" 前缀行聚合成一个 list 块
+    if (/^[-*•]\s+/.test(text)) {
+      const items = text
+        .split(/(?:^|\s)[-•]\s+/)
+        .map((seg) => seg.trim())
+        .filter(Boolean)
+      if (items.length) blocks.push({ type: 'list', items })
+      continue
+    }
+
     const h = trimmed.match(/<h([1-6])[^>]*>/i)
     if (h) {
       const lvl = parseInt(h[1], 10)
