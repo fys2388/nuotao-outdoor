@@ -251,7 +251,15 @@ async def _permission_denied_error_handler(
 
 @app.middleware("http")
 async def trace_middleware(request: Request, call_next) -> Response:
-    """Attach a trace_id to every request (forwarded or generated)."""
+    """Attach a trace_id to every request (forwarded or generated).
+
+    The trace_id is written to the ``X-Trace-Id`` response header and, for JSON
+    bodies, injected as a top-level ``trace_id`` field so the unified response
+    contract (AGENTS.md 2.4) holds across success, business-error, HTTP-exception
+    and unexpected-exception paths. Existing body fields are preserved; the
+    header remains the authoritative source and is never overwritten by a body
+    value.
+    """
     trace_id = request.headers.get(TRACE_ID_HEADER) or new_trace_id()
     token = set_trace_id(trace_id)
     try:
@@ -264,7 +272,67 @@ async def trace_middleware(request: Request, call_next) -> Response:
     finally:
         reset_trace_id(token)
     response.headers[TRACE_ID_HEADER] = trace_id
+    response = await _inject_trace_id_into_body(response, request, trace_id)
     return response
+
+
+# Liveness/readiness probes have a strict, stable body contract that load
+# balancers and monitors parse. Never inject trace_id into them.
+_TRACE_BODY_SKIP_PATHS = frozenset({"/api/v1/healthz", "/api/v1/readyz"})
+
+
+async def _inject_trace_id_into_body(
+    response: Response, request: Request, trace_id: str
+) -> Response:
+    """Inject ``trace_id`` into a JSON response body (idempotent).
+
+    ``call_next`` returns a *streaming* response whose body is not yet buffered,
+    so we must consume the body iterator, parse the JSON, inject ``trace_id`` and
+    rebuild the response. Only ``application/json`` responses are touched; HTML,
+    file and streaming responses pass through unchanged. Because consuming the
+    iterator exhausts it, the body is ALWAYS rebuilt from the buffered bytes —
+    otherwise non-dict JSON bodies (e.g. top-level lists) would come back empty.
+    Existing body fields are preserved and ``trace_id`` is only added to objects
+    when absent, so current API clients are unaffected.
+
+    Health/readiness probes are excluded: their minimal body (``{"status": ...}``)
+    is a stable contract consumed by load balancers and monitors.
+    """
+    if request.url.path in _TRACE_BODY_SKIP_PATHS:
+        return response
+
+    content_type = response.headers.get("content-type", "")
+    if "application/json" not in content_type:
+        return response
+
+    raw = b""
+    async for chunk in response.body_iterator:
+        raw += chunk
+
+    payload: object
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        payload = None  # malformed/empty body — rebuild as-is below
+
+    if isinstance(payload, dict):
+        payload.setdefault("trace_id", trace_id)
+        new_body = json.dumps(payload).encode("utf-8")
+    else:
+        # Top-level list / scalar / malformed JSON — pass through untouched.
+        new_body = raw
+
+    rebuilt = Response(
+        content=new_body,
+        status_code=response.status_code,
+        media_type="application/json",
+        headers=dict(response.headers),
+        background=response.background,
+    )
+    # Keep the authoritative header value (Response.__init__ would not unset it,
+    # but be explicit so header and body can never diverge).
+    rebuilt.headers[TRACE_ID_HEADER] = trace_id
+    return rebuilt
 
 
 # ---------------------------------------------------------------------------
