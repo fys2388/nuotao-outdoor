@@ -86,12 +86,30 @@ const CATEGORY_IMAGES: string[] = [
   'https://images.pexels.com/photos/210243/pexels-photo-210243.jpeg?auto=compress&cs=tinysrgb&w=600', // forest
 ]
 
+// Hero background carousel (Pexels, each ID verified HTTP 200 at w=1600).
+// Rotated with a fade transition behind the slate gradient overlay.
+const HERO_IMAGES: string[] = [
+  'https://images.pexels.com/photos/1365425/pexels-photo-1365425.jpeg?auto=compress&cs=tinysrgb&w=1600', // mountain range
+  'https://images.pexels.com/photos/1266810/pexels-photo-1266810.jpeg?auto=compress&cs=tinysrgb&w=1600', // tent camping
+  'https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=1600', // hiker trail
+]
+
 
 export default function PublicHome() {
   const [categories, setCategories] = useState<PublicCategory[]>([])
   const [featured, setFeatured] = useState<PublicProduct[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [heroIndex, setHeroIndex] = useState(0)
+
+  // Rotate the hero background image every 6 seconds (fade handled via CSS opacity).
+  useEffect(() => {
+    if (HERO_IMAGES.length <= 1) return
+    const id = setInterval(() => {
+      setHeroIndex((i) => (i + 1) % HERO_IMAGES.length)
+    }, 6000)
+    return () => clearInterval(id)
+  }, [])
 
   useSeo(
     'Nuotao Outdoor — OEM/ODM Outdoor Gear Manufacturer & Wholesale Sourcing',
@@ -125,18 +143,34 @@ export default function PublicHome() {
 
   return (
     <PublicLayout currentPath="/">
-      {/* Hero — OEM/ODM manufacturer positioning (photo background + slate overlay) */}
-      <div
-        style={{
-          color: '#FFFFFF',
-          padding: '96px 32px',
-          backgroundImage: `linear-gradient(90deg, rgba(31,41,51,0.94) 0%, rgba(47,62,78,0.86) 45%, rgba(47,62,78,0.42) 100%), url('https://images.pexels.com/photos/1365425/pexels-photo-1365425.jpeg?auto=compress&cs=tinysrgb&w=1600')`,
-          backgroundSize: 'cover',
-          backgroundPosition: 'center',
-          backgroundRepeat: 'no-repeat',
-        }}
-      >
-        <div style={{ maxWidth: 1200, margin: '0 auto' }}>
+      {/* Hero — OEM/ODM manufacturer positioning (rotating photo carousel + slate overlay) */}
+      <div style={{ position: 'relative', color: '#FFFFFF', padding: '96px 32px', overflow: 'hidden' }}>
+        {/* Stacked background photos with fade transition */}
+        {HERO_IMAGES.map((src, i) => (
+          <div
+            key={src}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              backgroundImage: `url('${src}')`,
+              backgroundSize: 'cover',
+              backgroundPosition: 'center',
+              opacity: i === heroIndex ? 1 : 0,
+              transition: 'opacity 1s ease-in-out',
+              zIndex: 0,
+            }}
+          />
+        ))}
+        {/* Slate gradient overlay for text legibility */}
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            backgroundImage: 'linear-gradient(90deg, rgba(31,41,51,0.94) 0%, rgba(47,62,78,0.86) 45%, rgba(47,62,78,0.42) 100%)',
+            zIndex: 1,
+          }}
+        />
+        <div style={{ position: 'relative', zIndex: 2, maxWidth: 1200, margin: '0 auto' }}>
           <Paragraph style={{ color: '#C3CFDA', fontSize: 14, letterSpacing: 1.5, marginBottom: 8, textTransform: 'uppercase' }}>
             Wholesale · OEM · ODM · Global Sourcing
           </Paragraph>
