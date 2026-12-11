@@ -69,20 +69,21 @@ const OEM_PROCESS: { step: string; label: string }[] = [
   { step: '04', label: 'Bulk Production' },
 ]
 
-// Curated outdoor photography for category tiles (Unsplash, project-approved source).
-// Assigned to categories by index so every category gets a real image without
-// hardcoding per-slug entries (new categories simply wrap around the pool).
+// Curated outdoor photography for category tiles (Pexels, stable CDN — each ID
+// verified returning HTTP 200). Assigned to categories by index so every category
+// gets a real image without hardcoding per-slug entries (new categories wrap around).
 const CATEGORY_IMAGES: string[] = [
-  'https://images.unsplash.com/photo-1504280390367-361c6d9f38f4?auto=format&fit=crop&w=600', // camping tent dusk
-  'https://images.unsplash.com/photo-1478131143081-80b7c9ad71b1?auto=format&fit=crop&w=600', // backpack hiking
-  'https://images.unsplash.com/photo-1537905569824-d89f14a34740?auto=format&fit=crop&w=600', // camping chairs
-  'https://images.unsplash.com/photo-1471193945509-9ad06e7e11b7?auto=format&fit=crop&w=600', // lantern light
-  'https://images.unsplash.com/photo-1510318449987-b8bd353da0f4?auto=format&fit=crop&w=600', // cooking outdoors
-  'https://images.unsplash.com/photo-1502680390469-be75c86b636f?auto=format&fit=crop&w=600', // mountain trek
-  'https://images.unsplash.com/photo-1445308394789-88864c7a71f5?auto=format&fit=crop&w=600', // sleeping bag
-  'https://images.unsplash.com/photo-1526401482262-7a98bbadf6bb?auto=format&fit=crop&w=600', // water bottle
-  'https://images.unsplash.com/photo-1551632811-561732d1e306?auto=format&fit=crop&w=600', // hiking trail
-  'https://images.unsplash.com/photo-1487730116645-72489c48bd9e?auto=format&fit=crop&w=600', // gear flatlay
+  'https://images.pexels.com/photos/1266810/pexels-photo-1266810.jpeg?auto=compress&cs=tinysrgb&w=600', // tent camping
+  'https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=600', // hiking
+  'https://images.pexels.com/photos/672358/pexels-photo-672358.jpeg?auto=compress&cs=tinysrgb&w=600', // campfire
+  'https://images.pexels.com/photos/2382681/pexels-photo-2382681.jpeg?auto=compress&cs=tinysrgb&w=600', // backpack
+  'https://images.pexels.com/photos/1365425/pexels-photo-1365425.jpeg?auto=compress&cs=tinysrgb&w=600', // mountain
+  'https://images.pexels.com/photos/1174775/pexels-photo-1174775.jpeg?auto=compress&cs=tinysrgb&w=600', // gear
+  'https://images.pexels.com/photos/1838490/pexels-photo-1838490.jpeg?auto=compress&cs=tinysrgb&w=600', // trail
+  'https://images.pexels.com/photos/1058959/pexels-photo-1058959.jpeg?auto=compress&cs=tinysrgb&w=600', // outdoor
+  'https://images.pexels.com/photos/2632060/pexels-photo-2632060.jpeg?auto=compress&cs=tinysrgb&w=600', // camper
+  'https://images.pexels.com/photos/1585385/pexels-photo-1585385.jpeg?auto=compress&cs=tinysrgb&w=600', // lake camp
+  'https://images.pexels.com/photos/210243/pexels-photo-210243.jpeg?auto=compress&cs=tinysrgb&w=600', // forest
 ]
 
 
@@ -129,7 +130,7 @@ export default function PublicHome() {
         style={{
           color: '#FFFFFF',
           padding: '96px 32px',
-          backgroundImage: `linear-gradient(90deg, rgba(31,41,51,0.94) 0%, rgba(47,62,78,0.86) 45%, rgba(47,62,78,0.42) 100%), url('https://images.unsplash.com/photo-1504280390367-361c6d9f38f4?auto=format&fit=crop&w=1600')`,
+          backgroundImage: `linear-gradient(90deg, rgba(31,41,51,0.94) 0%, rgba(47,62,78,0.86) 45%, rgba(47,62,78,0.42) 100%), url('https://images.pexels.com/photos/1365425/pexels-photo-1365425.jpeg?auto=compress&cs=tinysrgb&w=1600')`,
           backgroundSize: 'cover',
           backgroundPosition: 'center',
           backgroundRepeat: 'no-repeat',
@@ -441,17 +442,17 @@ export default function PublicHome() {
                   {
                     title: 'Product Development',
                     desc: 'From concept and drawings to prototyping and sampling, built to your specifications.',
-                    img: 'https://images.unsplash.com/photo-1581091226825-a6a2a5aee158?auto=format&fit=crop&w=600',
+                    img: 'https://images.pexels.com/photos/3846205/pexels-photo-3846205.jpeg?auto=compress&cs=tinysrgb&w=600',
                   },
                   {
                     title: 'Manufacturing Coordination',
                     desc: 'We coordinate production across vetted manufacturing partners to match your volume and timeline.',
-                    img: 'https://images.unsplash.com/photo-1565043676747-b11f11e39b90?auto=format&fit=crop&w=600',
+                    img: 'https://images.pexels.com/photos/1108101/pexels-photo-1108101.jpeg?auto=compress&cs=tinysrgb&w=600',
                   },
                   {
                     title: 'Quality Inspection',
                     desc: 'In-line and final inspection plus material and performance testing before shipment.',
-                    img: 'https://images.unsplash.com/photo-1553413077-190dd306871c?auto=format&fit=crop&w=600',
+                    img: 'https://images.pexels.com/photos/236705/pexels-photo-236705.jpeg?auto=compress&cs=tinysrgb&w=600',
                   },
                 ].map((f) => (
                   <Col xs={24} sm={8} key={f.title}>
