@@ -251,7 +251,15 @@ async def _permission_denied_error_handler(
 
 @app.middleware("http")
 async def trace_middleware(request: Request, call_next) -> Response:
-    """Attach a trace_id to every request (forwarded or generated)."""
+    """Attach a trace_id to every request (forwarded or generated).
+
+    The trace_id is written to the ``X-Trace-Id`` response header and, for JSON
+    bodies, injected as a top-level ``trace_id`` field so the unified response
+    contract (AGENTS.md 2.4) holds across success, business-error, HTTP-exception
+    and unexpected-exception paths. Existing body fields are preserved; the
+    header remains the authoritative source and is never overwritten by a body
+    value.
+    """
     trace_id = request.headers.get(TRACE_ID_HEADER) or new_trace_id()
     token = set_trace_id(trace_id)
     try:
@@ -264,7 +272,40 @@ async def trace_middleware(request: Request, call_next) -> Response:
     finally:
         reset_trace_id(token)
     response.headers[TRACE_ID_HEADER] = trace_id
+    _inject_trace_id_into_body(response, trace_id)
     return response
+
+
+def _inject_trace_id_into_body(response: Response, trace_id: str) -> None:
+    """Inject ``trace_id`` into a JSON response body (idempotent).
+
+    Only ``application/json`` responses with a buffered body are touched. The
+    existing body fields are preserved and ``trace_id`` is only added when
+    absent, so current API clients are unaffected. Non-JSON responses (HTML,
+    files, streaming) are left untouched.
+    """
+    content_type = response.headers.get("content-type", "")
+    if "application/json" not in content_type:
+        return
+    if not hasattr(response, "body") or not isinstance(response.body, (bytes, bytearray)):
+        return
+
+    import json as _json
+
+    try:
+        payload = json.loads(bytes(response.body))
+    except (ValueError, UnicodeDecodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    if "trace_id" in payload:
+        return
+
+    payload["trace_id"] = trace_id
+    new_body = _json.dumps(payload).encode("utf-8")
+    # Bypass Response.__init__ (which would reset headers); update body + length.
+    object.__setattr__(response, "_body", new_body)
+    response.headers["content-length"] = str(len(new_body))
 
 
 # ---------------------------------------------------------------------------
