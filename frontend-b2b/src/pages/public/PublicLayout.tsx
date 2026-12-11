@@ -1,5 +1,6 @@
-import React from 'react'
-import { Layout, Button, Typography } from 'antd'
+import React, { useEffect, useState } from 'react'
+import { Layout, Button, Typography, Drawer, Menu } from 'antd'
+import { MenuOutlined } from '@ant-design/icons'
 import { navigate } from '../../api/publicApi'
 
 const { Header, Content, Footer } = Layout
@@ -30,6 +31,27 @@ function isNavActive(itemPath: string, currentPath: string): boolean {
   return currentPath === itemPath || currentPath.startsWith(itemPath + '/')
 }
 
+// Breakpoint per acceptance spec: mobile <=768px, desktop >=769px.
+const MOBILE_QUERY = '(max-width: 768px)'
+
+function useIsMobile(): boolean {
+  const [isMobile, setIsMobile] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.matchMedia(MOBILE_QUERY).matches,
+  )
+  useEffect(() => {
+    const mql = window.matchMedia(MOBILE_QUERY)
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches)
+    // Safari <14 needs addListener; modern browsers use addEventListener.
+    if (mql.addEventListener) {
+      mql.addEventListener('change', onChange)
+      return () => mql.removeEventListener('change', onChange)
+    }
+    mql.addListener(onChange)
+    return () => mql.removeListener(onChange)
+  }, [])
+  return isMobile
+}
+
 export default function PublicLayout({
   children,
   currentPath,
@@ -37,6 +59,87 @@ export default function PublicLayout({
   children: React.ReactNode
   currentPath: string
 }) {
+  const isMobile = useIsMobile()
+  const [drawerOpen, setDrawerOpen] = useState(false)
+
+  // Close the drawer whenever the active route changes (navigation completes).
+  useEffect(() => {
+    setDrawerOpen(false)
+  }, [currentPath])
+
+  const go = (path: string) => {
+    setDrawerOpen(false)
+    navigate(path)
+  }
+
+  const desktopNav = (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 28 }}>
+      <nav style={{ display: 'flex', alignItems: 'center', gap: 24 }}>
+        {NAV_ITEMS.map((item) => {
+          const active = isNavActive(item.path, currentPath)
+          return (
+            <span
+              key={item.path}
+              onClick={() => navigate(item.path)}
+              style={{
+                cursor: 'pointer',
+                fontSize: 15,
+                fontWeight: active ? 600 : 400,
+                color: active ? COLORS.forest : COLORS.charcoal,
+                borderBottom: active ? `2px solid ${COLORS.orange}` : '2px solid transparent',
+                paddingBottom: 4,
+              }}
+            >
+              {item.label}
+            </span>
+          )
+        })}
+      </nav>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+        <Button
+          type="primary"
+          onClick={() => navigate('/request-a-quote')}
+          style={{ background: COLORS.forest, borderColor: COLORS.forest, fontWeight: 600 }}
+        >
+          Request a Quote
+        </Button>
+        <span
+          onClick={() => navigate('/login')}
+          style={{ cursor: 'pointer', fontSize: 14, color: COLORS.charcoal }}
+        >
+          Partner Login
+        </span>
+      </div>
+    </div>
+  )
+
+  const mobileNav = (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <Button
+        type="primary"
+        onClick={() => navigate('/request-a-quote')}
+        style={{
+          background: COLORS.forest,
+          borderColor: COLORS.forest,
+          fontWeight: 600,
+          padding: '0 8px',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        Request a Quote
+      </Button>
+      <Button
+        aria-label={drawerOpen ? 'Close navigation menu' : 'Open navigation menu'}
+        aria-expanded={drawerOpen}
+        aria-haspopup="true"
+        icon={<MenuOutlined />}
+        onClick={() => setDrawerOpen(true)}
+        style={{ borderColor: COLORS.charcoal, color: COLORS.charcoal }}
+      />
+    </div>
+  )
+
   return (
     <Layout style={{ minHeight: '100vh', background: COLORS.white }}>
       <Header
@@ -46,9 +149,10 @@ export default function PublicLayout({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          padding: '0 32px',
+          padding: isMobile ? '0 8px' : '0 32px',
           height: 64,
           lineHeight: 'normal',
+          gap: 8,
         }}
       >
         <div
@@ -56,7 +160,7 @@ export default function PublicLayout({
           style={{
             cursor: 'pointer',
             color: COLORS.forest,
-            fontSize: 20,
+            fontSize: isMobile ? 17 : 20,
             fontWeight: 700,
             letterSpacing: 0.2,
             whiteSpace: 'nowrap',
@@ -65,46 +169,32 @@ export default function PublicLayout({
           Nuotao Outdoor
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 28 }}>
-          <nav style={{ display: 'flex', alignItems: 'center', gap: 24 }}>
-            {NAV_ITEMS.map((item) => {
-              const active = isNavActive(item.path, currentPath)
-              return (
-                <span
-                  key={item.path}
-                  onClick={() => navigate(item.path)}
-                  style={{
-                    cursor: 'pointer',
-                    fontSize: 15,
-                    fontWeight: active ? 600 : 400,
-                    color: active ? COLORS.forest : COLORS.charcoal,
-                    borderBottom: active ? `2px solid ${COLORS.orange}` : '2px solid transparent',
-                    paddingBottom: 4,
-                  }}
-                >
-                  {item.label}
-                </span>
-              )
-            })}
-          </nav>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-            <Button
-              type="primary"
-              onClick={() => navigate('/request-a-quote')}
-              style={{ background: COLORS.forest, borderColor: COLORS.forest, fontWeight: 600 }}
-            >
-              Request a Quote
-            </Button>
-            <span
-              onClick={() => navigate('/login')}
-              style={{ cursor: 'pointer', fontSize: 14, color: COLORS.charcoal }}
-            >
-              Partner Login
-            </span>
-          </div>
-        </div>
+        {isMobile ? mobileNav : desktopNav}
       </Header>
+
+      <Drawer
+        placement="right"
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        title="Navigation"
+        // ESC-to-close is provided natively by antd Drawer (keyboard dismissible).
+      >
+        <Menu
+          mode="vertical"
+          selectedKeys={[currentPath]}
+          items={[
+            ...NAV_ITEMS.map((item) => ({
+              key: item.path,
+              label: item.label,
+            })),
+            { type: 'divider' as const },
+            { key: '/login', label: 'Partner Login' },
+            { key: '/request-a-quote', label: 'Request a Quote' },
+          ]}
+          onClick={({ key }) => go(key)}
+          style={{ borderInlineEnd: 'none' }}
+        />
+      </Drawer>
 
       <Content style={{ background: COLORS.white }}>{children}</Content>
 
