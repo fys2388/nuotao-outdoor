@@ -3,7 +3,7 @@ import { Row, Col, Button, Typography, Spin, Alert, Descriptions, Space } from '
 import { publicApi, navigate, PublicProduct } from '../../api/publicApi'
 import PublicLayout, { COLORS } from './PublicLayout'
 import { useSeo } from '../../hooks/useSeo'
-import { stripHtml } from '../../utils/text'
+import { htmlToBlocks } from '../../utils/text'
 
 const { Title, Text, Paragraph } = Typography
 
@@ -161,11 +161,38 @@ export default function PublicProductDetail({ slug }: { slug: string }) {
                 {product.title}
               </Title>
               {product.description && (
-                <Paragraph
-                  style={{ color: COLORS.charcoal, fontSize: 15, lineHeight: 1.65, opacity: 0.9 }}
-                >
-                  {stripHtml(product.description)}
-                </Paragraph>
+                <div style={{ marginBottom: 28 }}>
+                  {htmlToBlocks(product.description).map((block, i) => {
+                    if (block.type === 'heading') {
+                      return (
+                        <Title
+                          key={i}
+                          level={block.level}
+                          style={{ color: COLORS.charcoal, fontSize: block.level === 2 ? 20 : 16, marginTop: i === 0 ? 0 : 20, marginBottom: 10 }}
+                        >
+                          {block.text}
+                        </Title>
+                      )
+                    }
+                    if (block.type === 'list') {
+                      return (
+                        <ul key={i} style={{ color: COLORS.charcoal, fontSize: 15, lineHeight: 1.7, paddingLeft: 22, margin: '0 0 18px', opacity: 0.92 }}>
+                          {block.items.map((item, j) => (
+                            <li key={j} style={{ marginBottom: 6 }}>{item}</li>
+                          ))}
+                        </ul>
+                      )
+                    }
+                    return (
+                      <Paragraph
+                        key={i}
+                        style={{ color: COLORS.charcoal, fontSize: 15, lineHeight: 1.7, opacity: 0.92, marginBottom: 16 }}
+                      >
+                        {block.text}
+                      </Paragraph>
+                    )
+                  })}
+                </div>
               )}
 
               {product.specifications &&
