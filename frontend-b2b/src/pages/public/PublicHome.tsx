@@ -107,8 +107,17 @@ export default function PublicHome() {
 
   return (
     <PublicLayout currentPath="/">
-      {/* Hero — OEM/ODM manufacturer positioning */}
-      <div style={{ background: COLORS.forest, color: '#FFFFFF', padding: '72px 32px' }}>
+      {/* Hero — OEM/ODM manufacturer positioning (photo background + slate overlay) */}
+      <div
+        style={{
+          color: '#FFFFFF',
+          padding: '96px 32px',
+          backgroundImage: `linear-gradient(90deg, rgba(31,41,51,0.94) 0%, rgba(47,62,78,0.86) 45%, rgba(47,62,78,0.42) 100%), url('https://images.unsplash.com/photo-1504280390367-361c6d9f38f4?auto=format&fit=crop&w=1600')`,
+          backgroundSize: 'cover',
+          backgroundPosition: 'center',
+          backgroundRepeat: 'no-repeat',
+        }}
+      >
         <div style={{ maxWidth: 1200, margin: '0 auto' }}>
           <Paragraph style={{ color: '#C3CFDA', fontSize: 14, letterSpacing: 1.5, marginBottom: 8, textTransform: 'uppercase' }}>
             Wholesale · OEM · ODM · Global Sourcing
