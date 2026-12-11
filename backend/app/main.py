@@ -272,40 +272,50 @@ async def trace_middleware(request: Request, call_next) -> Response:
     finally:
         reset_trace_id(token)
     response.headers[TRACE_ID_HEADER] = trace_id
-    _inject_trace_id_into_body(response, trace_id)
+    response = await _inject_trace_id_into_body(response, trace_id)
     return response
 
 
-def _inject_trace_id_into_body(response: Response, trace_id: str) -> None:
+async def _inject_trace_id_into_body(response: Response, trace_id: str) -> Response:
     """Inject ``trace_id`` into a JSON response body (idempotent).
 
-    Only ``application/json`` responses with a buffered body are touched. The
-    existing body fields are preserved and ``trace_id`` is only added when
-    absent, so current API clients are unaffected. Non-JSON responses (HTML,
-    files, streaming) are left untouched.
+    ``call_next`` returns a *streaming* response whose body is not yet buffered,
+    so we must consume the body iterator, parse the JSON, inject ``trace_id`` and
+    rebuild the response. Only ``application/json`` responses are touched; HTML,
+    file and streaming responses pass through unchanged. Existing body fields are
+    preserved and ``trace_id`` is only added when absent, so current API clients
+    are unaffected.
     """
     content_type = response.headers.get("content-type", "")
     if "application/json" not in content_type:
-        return
-    if not hasattr(response, "body") or not isinstance(response.body, (bytes, bytearray)):
-        return
+        return response
 
-    import json as _json
+    raw = b""
+    async for chunk in response.body_iterator:
+        raw += chunk
 
     try:
-        payload = json.loads(bytes(response.body))
+        payload = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
-        return
+        # Not a JSON object body (e.g. empty or malformed) — pass through.
+        return response
     if not isinstance(payload, dict):
-        return
-    if "trace_id" in payload:
-        return
+        return response
 
-    payload["trace_id"] = trace_id
-    new_body = _json.dumps(payload).encode("utf-8")
-    # Bypass Response.__init__ (which would reset headers); update body + length.
-    object.__setattr__(response, "_body", new_body)
-    response.headers["content-length"] = str(len(new_body))
+    payload.setdefault("trace_id", trace_id)
+    new_body = json.dumps(payload).encode("utf-8")
+
+    rebuilt = Response(
+        content=new_body,
+        status_code=response.status_code,
+        media_type="application/json",
+        headers=dict(response.headers),
+        background=response.background,
+    )
+    # Keep the authoritative header value (Response.__init__ would not unset it,
+    # but be explicit so header and body can never diverge).
+    rebuilt.headers[TRACE_ID_HEADER] = trace_id
+    return rebuilt
 
 
 # ---------------------------------------------------------------------------
