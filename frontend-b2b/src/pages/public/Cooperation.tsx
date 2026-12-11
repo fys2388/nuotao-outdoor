@@ -120,7 +120,7 @@ export default function Cooperation() {
           <Title level={3} style={{ color: '#FFFFFF', marginTop: 0 }}>
             Start a Conversation
           </Title>
-          <Paragraph style={{ color: '#E4EDE6', fontSize: 15, maxWidth: 640 }}>
+          <Paragraph style={{ color: '#DCE3EA', fontSize: 15, maxWidth: 640 }}>
             Send us your enquiry and our team will follow up to discuss wholesale pricing and next
             steps. You can reach us through any of the channels below.
           </Paragraph>
@@ -144,7 +144,7 @@ export default function Cooperation() {
             <Button
               size="large"
               href={`mailto:${SITE_CONFIG.contact.email}`}
-              style={{ background: 'transparent', borderColor: '#E4EDE6', color: '#FFFFFF', fontWeight: 600 }}
+              style={{ background: 'transparent', borderColor: '#DCE3EA', color: '#FFFFFF', fontWeight: 600 }}
             >
               Email Our B2B Team
             </Button>

@@ -110,13 +110,13 @@ export default function PublicHome() {
       {/* Hero — OEM/ODM manufacturer positioning */}
       <div style={{ background: COLORS.forest, color: '#FFFFFF', padding: '72px 32px' }}>
         <div style={{ maxWidth: 1200, margin: '0 auto' }}>
-          <Paragraph style={{ color: '#CFE0D3', fontSize: 14, letterSpacing: 1.5, marginBottom: 8, textTransform: 'uppercase' }}>
+          <Paragraph style={{ color: '#C3CFDA', fontSize: 14, letterSpacing: 1.5, marginBottom: 8, textTransform: 'uppercase' }}>
             Wholesale · OEM · ODM · Global Sourcing
           </Paragraph>
           <Title level={1} style={{ color: '#FFFFFF', marginBottom: 16, fontSize: 40 }}>
             Outdoor Gear Wholesale &amp; OEM/ODM Solutions
           </Title>
-          <Paragraph style={{ color: '#E4EDE6', fontSize: 18, maxWidth: 680, marginBottom: 32 }}>
+          <Paragraph style={{ color: '#DCE3EA', fontSize: 18, maxWidth: 680, marginBottom: 32 }}>
             Source practical outdoor equipment for your business. Explore wholesale products,
             private-label customization, and flexible sourcing solutions for global distributors
             and retailers.
@@ -142,7 +142,7 @@ export default function PublicHome() {
               Explore Products
             </Button>
           </div>
-          <div style={{ marginTop: 28, fontSize: 13, color: '#CFE0D3', letterSpacing: 0.5 }}>
+          <div style={{ marginTop: 28, fontSize: 13, color: '#C3CFDA', letterSpacing: 0.5 }}>
             Wholesale Supply &nbsp;|&nbsp; Private Label Options &nbsp;|&nbsp; Global Sourcing
           </div>
         </div>
