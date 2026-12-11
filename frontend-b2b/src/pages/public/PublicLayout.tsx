@@ -7,8 +7,10 @@ const { Header, Content, Footer } = Layout
 const { Text } = Typography
 
 // Shared brand palette for the public B2B showcase.
+// Primary brand color is a deep slate blue (outdoor/reliable/professional);
+// pairs with the warm orange accent for a complementary blue-orange scheme.
 export const COLORS = {
-  forest: '#2E5E3A',
+  forest: '#2F3E4E',
   orange: '#E8743B',
   charcoal: '#2B2B2B',
   white: '#FAFAF7',
