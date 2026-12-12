@@ -334,6 +334,15 @@ class Settings(BaseSettings):
     outbox_retry_max_seconds: int = 300
     outbox_dispatcher_interval_seconds: int = 5
 
+    # --- R2-B Goods Receipt -------------------------------------------------
+    # The single sanctioned path that increases warehouse stock from
+    # procurement. Disabled by default so turning the receipt flow on is always
+    # an explicit, reversible operation; while disabled the new endpoint
+    # responds 503 and the legacy status-only endpoints keep their old
+    # behaviour. When enabled, legacy status-only receipt endpoints are refused
+    # so stock can no longer change without a real Goods Receipt.
+    goods_receipt_inventory_enabled: bool = False
+
     # Default agent policies (config-driven; overridable per agent in the DB).
     agent_default_execution_timeout: int = 300
     agent_default_approval_timeout: int = 86400
