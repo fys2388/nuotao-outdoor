@@ -281,6 +281,19 @@ async def trace_middleware(request: Request, call_next) -> Response:
 _TRACE_BODY_SKIP_PATHS = frozenset({"/api/v1/healthz", "/api/v1/readyz"})
 
 
+def _without_content_length(headers) -> dict[str, str]:
+    """Drop the stale Content-Length so Response recomputes it for the new body.
+
+    ``_inject_trace_id_into_body`` rewrites the JSON body, which changes its
+    byte length. Rebuilding the response with the original headers would keep
+    the old ``Content-Length`` (Starlette only recomputes it when the header is
+    absent), so the server would send fewer bytes than it announced and uvicorn
+    raises ``Response content longer than Content-Length``. Every other header
+    is preserved verbatim.
+    """
+    return {k: v for k, v in headers.items() if k.lower() != "content-length"}
+
+
 async def _inject_trace_id_into_body(
     response: Response, request: Request, trace_id: str
 ) -> Response:
@@ -326,7 +339,7 @@ async def _inject_trace_id_into_body(
         content=new_body,
         status_code=response.status_code,
         media_type="application/json",
-        headers=dict(response.headers),
+        headers=_without_content_length(response.headers),
         background=response.background,
     )
     # Keep the authoritative header value (Response.__init__ would not unset it,
