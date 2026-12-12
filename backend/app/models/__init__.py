@@ -83,6 +83,7 @@ from app.models.customer_learning import (
 )
 from app.models.edm_subscription import EDMSendLog, EmailSubscription
 from app.models.event import EventLog
+from app.models.goods_receipt import GoodsReceipt, GoodsReceiptItem, InventoryMovement
 from app.models.growth_memory import GrowthMemory
 from app.models.identity import WorkspaceIdentityLink
 from app.models.image_gen import ImageGenerationTask
@@ -224,9 +225,12 @@ __all__ = [
     "EDMCampaign",
     "EventLog",
     "ExchangeRate",
+    "GoodsReceipt",
+    "GoodsReceiptItem",
     "ImageGenerationTask",
     "Influencer",
     "InfluencerCollaboration",
+    "InventoryMovement",
     "InventorySnapshot",
     "LegalEntity",
     "ListingJob",

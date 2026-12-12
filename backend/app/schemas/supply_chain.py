@@ -356,3 +356,39 @@ class SupplyChainKnowledgeOut(BaseModel):
     trace_id: str | None
     created_at: datetime
     updated_at: datetime
+
+
+# --- R2-B Goods Receipt ------------------------------------------------------
+
+
+class GoodsReceiptItemIn(BaseModel):
+    """One line to receive against a purchase-order item."""
+
+    purchase_order_item_id: UUID
+    quantity: int = Field(gt=0, description="Units actually received in this batch")
+
+
+class GoodsReceiptCreate(BaseModel):
+    """Request body for the sanctioned stock-increase endpoint.
+
+    ``stock_ownership`` is explicit so supplier-direct fulfillment can never be
+    silently booked as Nuotao-owned warehouse stock (the service rejects it).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[GoodsReceiptItemIn] = Field(min_length=1)
+    location: Literal["cn", "us", "eu"] = "cn"
+    stock_ownership: Literal["nuotao_owned", "supplier_direct"] = "nuotao_owned"
+    note: str | None = Field(default=None, max_length=500)
+
+
+class GoodsReceiptOut(BaseModel):
+    """Result of a goods-receipt request (including idempotent replay)."""
+
+    goods_receipt_id: UUID
+    receipt_number: str
+    purchase_order_id: UUID
+    purchase_order_status: str
+    replayed: bool
+    total_received: dict[str, int]
