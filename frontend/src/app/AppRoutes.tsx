@@ -19,6 +19,7 @@ import AppShell from './AppShell'
 const DashboardPage = lazy(() => import('../pages/Dashboard'))
 const AlertsPage = lazy(() => import('../pages/Alerts'))
 const LoginPage = lazy(() => import('../pages/Login'))
+const OmsOrdersPage = lazy(() => import('../pages/OmsOrders'))
 const B2COverviewPage = lazy(() => import('../pages/B2COverview'))
 const B2BOverviewPage = lazy(() => import('../pages/B2BOverview'))
 const CapabilityPage = lazy(() => import('../pages/CapabilityPage'))
@@ -127,6 +128,7 @@ export default function AppRoutes() {
         <Route path="b2c/overview" element={page(<B2COverviewPage />)} />
         <Route path="b2c/products" element={page(<ProductsPage />)} />
         <Route path="b2c/orders" element={page(<OrdersPage />)} />
+        <Route path="oms/orders" element={page(<OmsOrdersPage />)} />
         <Route path="b2c/customers" element={page(<CustomersPage />)} />
         <Route path="b2c/marketing" element={page(<MarketingPage />)} />
         <Route path="b2c/after-sales" element={page(<AfterSalesPage />)} />
