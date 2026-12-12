@@ -343,6 +343,22 @@ class Settings(BaseSettings):
     # so stock can no longer change without a real Goods Receipt.
     goods_receipt_inventory_enabled: bool = False
 
+    # --- R2-C Unified OMS (read-only projection) ----------------------------
+    # The OMS is a read-only view over the authoritative B2C/B2B order systems:
+    # it never writes orders, payments, refunds, inventory, EventLog or Outbox.
+    # Disabled by default; a missing or malformed value must never enable it
+    # (pydantic bool parsing only accepts explicit truthy values).
+    oms_read_enabled: bool = False
+    # Hard cap on the requested offset: the read model merges two sources in
+    # memory, so unbounded deep paging would be a resource risk.
+    oms_read_max_offset: int = 10000
+    oms_read_max_limit: int = 200
+    # R2-C B2-A: bounded CSV export. ``max_rows`` is the TOTAL across both
+    # sources (never per-source); exceeding it returns 400 instead of silently
+    # truncating. ``batch_size`` is the read page size used to stay bounded.
+    oms_export_max_rows: int = 10000
+    oms_export_batch_size: int = 500
+
     # Default agent policies (config-driven; overridable per agent in the DB).
     agent_default_execution_timeout: int = 300
     agent_default_approval_timeout: int = 86400
