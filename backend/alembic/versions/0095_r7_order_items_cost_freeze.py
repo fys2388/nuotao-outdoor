@@ -40,7 +40,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "0095"
-down_revision = "0091"  # TODO: set to "0094" after 0094 merges to main
+down_revision = "0091a"  # R2 recovery: 0092-0094 absent on this branch; see 0091a docstring
 branch_labels = None
 depends_on = None
 

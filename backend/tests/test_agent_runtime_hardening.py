@@ -1219,7 +1219,9 @@ async def test_metrics_and_queue_and_sweeper_api(db_session, api_client) -> None
     sweeper = api_client.post("/api/v1/agent-sweeper/run", headers=_headers())
     assert sweeper.status_code == 200, sweeper.text
     body = sweeper.json()
-    assert set(body) == {
+    # OS-P1-3: the unified response contract adds a top-level trace_id, so the
+    # body is a superset of the sweeper result keys (>=, not exact equality).
+    assert set(body) >= {
         "approvals_expired",
         "stale_executions_failed",
         "tasks_requeued",

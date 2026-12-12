@@ -318,6 +318,47 @@ class Settings(BaseSettings):
     approval_default_warning_seconds: int = 3600
     approval_default_expire_seconds: int = 86400
 
+    # --- R2-A Transactional Outbox ------------------------------------------
+    # Business writes may enqueue an outbox row in the SAME transaction
+    # (atomicity of business fact + event). The dispatcher publishes committed
+    # rows to Redis Streams with at-least-once delivery; consumers deduplicate
+    # via outbox_consumer_inbox. The resident dispatcher is DISABLED by default
+    # so enabling 2.0 event flow is always an explicit, reversible operation.
+    outbox_dispatcher_enabled: bool = False
+    outbox_stream: str = "nuotao:outbox"
+    outbox_maxlen: int = 20000
+    outbox_batch_size: int = 100
+    outbox_lease_seconds: int = 60
+    outbox_max_attempts: int = 5
+    outbox_retry_base_seconds: int = 2
+    outbox_retry_max_seconds: int = 300
+    outbox_dispatcher_interval_seconds: int = 5
+
+    # --- R2-B Goods Receipt -------------------------------------------------
+    # The single sanctioned path that increases warehouse stock from
+    # procurement. Disabled by default so turning the receipt flow on is always
+    # an explicit, reversible operation; while disabled the new endpoint
+    # responds 503 and the legacy status-only endpoints keep their old
+    # behaviour. When enabled, legacy status-only receipt endpoints are refused
+    # so stock can no longer change without a real Goods Receipt.
+    goods_receipt_inventory_enabled: bool = False
+
+    # --- R2-C Unified OMS (read-only projection) ----------------------------
+    # The OMS is a read-only view over the authoritative B2C/B2B order systems:
+    # it never writes orders, payments, refunds, inventory, EventLog or Outbox.
+    # Disabled by default; a missing or malformed value must never enable it
+    # (pydantic bool parsing only accepts explicit truthy values).
+    oms_read_enabled: bool = False
+    # Hard cap on the requested offset: the read model merges two sources in
+    # memory, so unbounded deep paging would be a resource risk.
+    oms_read_max_offset: int = 10000
+    oms_read_max_limit: int = 200
+    # R2-C B2-A: bounded CSV export. ``max_rows`` is the TOTAL across both
+    # sources (never per-source); exceeding it returns 400 instead of silently
+    # truncating. ``batch_size`` is the read page size used to stay bounded.
+    oms_export_max_rows: int = 10000
+    oms_export_batch_size: int = 500
+
     # Default agent policies (config-driven; overridable per agent in the DB).
     agent_default_execution_timeout: int = 300
     agent_default_approval_timeout: int = 86400
@@ -416,5 +457,6 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return the cached application settings singleton."""
     return Settings()
+
 
 settings = get_settings()
