@@ -282,6 +282,11 @@ async def trace_middleware(request: Request, call_next) -> Response:
 # balancers and monitors parse. Never inject trace_id into them.
 _TRACE_BODY_SKIP_PATHS = frozenset({"/api/v1/healthz", "/api/v1/readyz"})
 
+# These endpoints return *business* trace data: their top-level ``trace_id`` is
+# the trace being queried, not the envelope of the current request. Rewriting it
+# would corrupt the payload, so the envelope injection is skipped here too.
+_TRACE_BODY_SKIP_PREFIXES = ("/api/v1/agent-traces/",)
+
 
 def _without_content_length(headers) -> dict[str, str]:
     """Drop the stale Content-Length so Response recomputes it for the new body.
@@ -313,7 +318,9 @@ async def _inject_trace_id_into_body(
     Health/readiness probes are excluded: their minimal body (``{"status": ...}``)
     is a stable contract consumed by load balancers and monitors.
     """
-    if request.url.path in _TRACE_BODY_SKIP_PATHS:
+    if request.url.path in _TRACE_BODY_SKIP_PATHS or request.url.path.startswith(
+        _TRACE_BODY_SKIP_PREFIXES
+    ):
         return response
 
     content_type = response.headers.get("content-type", "")
