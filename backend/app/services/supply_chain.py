@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.models.product import Product, ProductCost
 from app.models.supplier import Supplier
 from app.models.supply_chain import (
@@ -1111,6 +1112,19 @@ async def transition_purchase_order_status(
     )
 
 
+def _reject_status_only_receipt_in_service() -> None:
+    """Close the legacy status-only receipt paths when the real flow is on.
+
+    Guards service-layer callers (other services, workflows, schedulers, agent
+    tools) that bypass the HTTP endpoint.
+    """
+    if get_settings().goods_receipt_inventory_enabled:
+        raise SupplyChainError(
+            "status-only receipt is disabled while the goods-receipt flow is enabled; "
+            "use goods_receipt_service.create_goods_receipt"
+        )
+
+
 async def partial_receive_purchase_order(
     session: AsyncSession,
     *,
@@ -1120,6 +1134,7 @@ async def partial_receive_purchase_order(
     caller_user_id: str | None = None,
 ) -> PurchaseOrder:
     """ordered -> partial_received (first delivery batch arrived)."""
+    _reject_status_only_receipt_in_service()
     verified_actor, verified_actor_role = await _validate_procurement_actor(session, caller_user_id=caller_user_id)
     return await _transition_purchase_order(
         session,
@@ -1142,6 +1157,7 @@ async def receive_purchase_order(
     caller_user_id: str | None = None,
 ) -> PurchaseOrder:
     """ordered -> received (goods arrived)."""
+    _reject_status_only_receipt_in_service()
     verified_actor, verified_actor_role = await _validate_procurement_actor(session, caller_user_id=caller_user_id)
     return await _transition_purchase_order(
         session,

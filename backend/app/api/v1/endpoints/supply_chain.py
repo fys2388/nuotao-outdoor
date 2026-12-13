@@ -6,15 +6,18 @@ Data capture + lifecycle only. No Supply Chain Agent, no automatic purchasing.
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.endpoints.auth import get_current_user, require_role
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.tracing import get_trace_id
 from app.core.workspace import get_workspace_id
 from app.models.supplier import Supplier
 from app.schemas.supply_chain import (
+    GoodsReceiptCreate,
+    GoodsReceiptOut,
     InventoryCreate,
     InventoryOut,
     InventoryUpdate,
@@ -38,7 +41,7 @@ from app.schemas.supply_chain import (
     SupplyChainKnowledgeOut,
 )
 from app.schemas.user import UserResponse
-from app.services import supply_chain
+from app.services import goods_receipt_service, supply_chain
 
 router = APIRouter(tags=["supply-chain"])
 
@@ -426,6 +429,78 @@ async def order_purchase_order(
     return PurchaseOrderOut.model_validate(purchase_order)
 
 
+def _reject_status_only_receipt() -> None:
+    """Refuse legacy status-only receipt endpoints once the real flow is on.
+
+    While ``goods_receipt_inventory_enabled`` is False the legacy endpoints keep
+    their old behaviour (backwards compatible for existing callers/tests). Once
+    the goods-receipt flow is enabled, stock must only change through a receipt
+    with real line quantities, so the status-only paths are closed.
+    """
+    if get_settings().goods_receipt_inventory_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "status-only receipt is disabled while the goods-receipt flow is enabled; "
+                "use POST /api/v1/supply-chain/purchase-orders/{po_id}/receipts"
+            ),
+        )
+
+
+@router.post(
+    "/purchase-orders/{po_id}/receipts",
+    response_model=GoodsReceiptOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Book a goods receipt (the sanctioned stock-increase path)",
+)
+async def create_goods_receipt_endpoint(
+    po_id: UUID,
+    body: GoodsReceiptCreate,
+    db: DbSession,
+    workspace_id: WorkspaceId,
+    operator: Annotated[UserResponse, Depends(require_role("operator"))],
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
+) -> GoodsReceiptOut:
+    """Confirm a physical receipt of purchase-order lines (R2-B).
+
+    This is the ONLY endpoint that increases warehouse stock from procurement.
+    Receipt, inventory movements, snapshot, PO status, EventLog and the outbox
+    row are written in a single transaction, committed here.
+    """
+    if not get_settings().goods_receipt_inventory_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="goods receipt flow is disabled (GOODS_RECEIPT_INVENTORY_ENABLED=false)",
+        )
+    try:
+        result = await goods_receipt_service.create_goods_receipt(
+            db,
+            workspace_id=workspace_id,
+            po_id=po_id,
+            items=[
+                goods_receipt_service.ReceiptItemInput(
+                    purchase_order_item_id=item.purchase_order_item_id,
+                    quantity=item.quantity,
+                )
+                for item in body.items
+            ],
+            location=body.location,
+            idempotency_key=idempotency_key,
+            actor_user_id=str(getattr(operator, "id", "")),
+            note=body.note,
+            trace_id=get_trace_id(),
+            stock_ownership=body.stock_ownership,
+        )
+    except goods_receipt_service.GoodsReceiptNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except goods_receipt_service.GoodsReceiptConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except goods_receipt_service.GoodsReceiptValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    await db.commit()
+    return GoodsReceiptOut(**goods_receipt_service.serialize_result(result))
+
+
 @router.post(
     "/purchase-orders/{po_id}/partial-receive",
     response_model=PurchaseOrderOut,
@@ -441,6 +516,7 @@ async def partial_receive_purchase_order(
 
     RBAC: operator+ (M4.2.0-R2); records the acting user in the audit event.
     """
+    _reject_status_only_receipt()
     try:
         purchase_order = await supply_chain.partial_receive_purchase_order(
             db,
@@ -469,6 +545,7 @@ async def receive_purchase_order(
 
     RBAC: operator+ (M4.2.0-R2); records the acting user in the audit event.
     """
+    _reject_status_only_receipt()
     try:
         purchase_order = await supply_chain.receive_purchase_order(
             db,
