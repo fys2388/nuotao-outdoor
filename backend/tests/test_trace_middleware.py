@@ -256,3 +256,133 @@ async def test_rebuild_does_not_leave_transfer_encoding_conflict():
 
     assert rebuilt.headers["content-length"] == str(len(body))
     assert "transfer-encoding" not in rebuilt.headers
+
+
+# ---------------------------------------------------------------------------
+# P81-1: body trace_id must always equal the X-Trace-Id header
+# ---------------------------------------------------------------------------
+
+
+async def test_body_gets_trace_id_when_downstream_omits_it():
+    response = _streaming(b'{"status":"ok"}')
+    rebuilt = await _inject_trace_id_into_body(response, _request(), "header-id")
+    body = await _collect(rebuilt)
+
+    assert json.loads(body)["trace_id"] == "header-id"
+    assert rebuilt.headers[TRACE_ID_HEADER] == "header-id"
+
+
+async def test_body_keeps_trace_id_when_downstream_matches():
+    response = _streaming(b'{"status":"ok","trace_id":"header-id"}')
+    rebuilt = await _inject_trace_id_into_body(response, _request(), "header-id")
+    body = await _collect(rebuilt)
+
+    assert json.loads(body)["trace_id"] == "header-id"
+
+
+async def test_body_trace_id_overwritten_when_downstream_disagrees():
+    """A stale downstream value must never win over the header."""
+
+    response = _streaming(b'{"status":"ok","trace_id":"stale-id"}')
+    rebuilt = await _inject_trace_id_into_body(response, _request(), "header-id")
+    body = await _collect(rebuilt)
+
+    assert json.loads(body)["trace_id"] == "header-id"
+    assert rebuilt.headers[TRACE_ID_HEADER] == "header-id"
+
+
+# ---------------------------------------------------------------------------
+# P81-2 / P81-3: exception, probe, header and middleware compatibility
+# ---------------------------------------------------------------------------
+
+
+def _build_probe_app(*, trace: bool = True, metrics: bool = True):
+    from fastapi import FastAPI, HTTPException
+
+    from app.core.metrics import metrics_middleware
+
+    app = FastAPI()
+    if trace:
+        app.middleware("http")(trace_middleware)
+    if metrics:
+        app.middleware("http")(metrics_middleware)
+
+    @app.get("/api/v1/sample")
+    async def sample() -> dict[str, int]:
+        return {"value": 1}
+
+    @app.get("/api/v1/healthz")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/api/v1/readyz")
+    async def readyz() -> dict[str, str]:
+        return {"status": "ready"}
+
+    @app.get("/api/v1/boom")
+    async def boom() -> dict[str, int]:
+        raise HTTPException(status_code=500, detail="kaboom")
+
+    @app.get("/api/v1/crash")
+    async def crash() -> dict[str, int]:
+        raise RuntimeError("unexpected")
+
+    return app
+
+
+async def test_probes_keep_strict_body_contract():
+    app = _build_probe_app()
+
+    for path, expected in (("/api/v1/healthz", "ok"), ("/api/v1/readyz", "ready")):
+        response = await _get(app, path)
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload == {"status": expected}
+        assert "trace_id" not in payload
+        await _assert_length_matches(response)
+
+
+async def test_http_500_response_is_traced_and_length_consistent():
+    response = await _get(_build_probe_app(), "/api/v1/boom")
+
+    assert response.status_code == 500
+    assert response.json()["trace_id"]
+    await _assert_length_matches(response)
+
+
+async def test_unexpected_exception_yields_consistent_500():
+    """An unexpected exception yields a plain-text 500.
+
+    ``ServerErrorMiddleware`` renders that response *outside* the trace
+    middleware, so neither a JSON body rewrite nor an ``X-Trace-Id`` header is
+    expected here. What must hold is that the 500 still has a consistent
+    ``Content-Length`` and does not break the middleware chain.
+    """
+
+    response = await _get(_build_probe_app(), "/api/v1/crash")
+
+    assert response.status_code == 500
+    await _assert_length_matches(response)
+
+
+async def test_rebuild_preserves_content_type_and_encoding():
+    response = _streaming(
+        b'{"ok":true}',
+        extra={"content-encoding": "identity", "x-custom": "keep"},
+    )
+    rebuilt = await _inject_trace_id_into_body(response, _request(), "t")
+    body = await _collect(rebuilt)
+
+    assert rebuilt.headers["content-type"].startswith("application/json")
+    assert rebuilt.headers["content-encoding"] == "identity"
+    assert rebuilt.headers["x-custom"] == "keep"
+    assert rebuilt.headers["content-length"] == str(len(body))
+
+
+async def test_trace_metrics_middleware_combination_keeps_body_and_header_aligned():
+    response = await _get(_build_probe_app(trace=True, metrics=True), "/api/v1/sample")
+
+    assert response.status_code == 200
+    body_trace = response.json()["trace_id"]
+    assert body_trace == response.headers[TRACE_ID_HEADER]
+    await _assert_length_matches(response)

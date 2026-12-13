@@ -81,8 +81,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 APP_VERSION = "1.0.0"
 
 # Rate limiting configuration
-from app.core.rate_limit import limiter, rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+
+from app.core.rate_limit import limiter, rate_limit_exceeded_handler
 
 app = FastAPI(
     title=settings.app_name,
@@ -106,6 +107,7 @@ app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 
 # Auth audit logging middleware
 from app.middleware.auth_audit import AuthAuditMiddleware
+
 app.add_middleware(AuthAuditMiddleware)
 
 # CORS 中间件配置 - 允许前端跨域访问
@@ -329,7 +331,9 @@ async def _inject_trace_id_into_body(
         payload = None  # malformed/empty body — rebuild as-is below
 
     if isinstance(payload, dict):
-        payload.setdefault("trace_id", trace_id)
+        # The header is authoritative: overwrite any downstream value so the
+        # body can never disagree with ``X-Trace-Id``.
+        payload["trace_id"] = trace_id
         new_body = json.dumps(payload).encode("utf-8")
     else:
         # Top-level list / scalar / malformed JSON — pass through untouched.
