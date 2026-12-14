@@ -342,30 +342,68 @@ def test_commit_failure_is_uncertain_and_aborts(api_as, make_order, monkeypatch)
 def test_committed_items_survive_a_later_failure(
     api_as, make_order, query, monkeypatch
 ):
-    """Proof of real per-item transactions (R3-6).
+    """R3-6 — real persistence, not a scripted success.
 
-    The first two orders commit, the third aborts the batch, and the fourth must
-    never run. The first two rows must still be present afterwards.
+    The first two orders go through the real ``transition()`` so their history,
+    operation log and outbox rows are genuinely written and committed; the third
+    order raises ``OperationalError`` before touching the database; the fourth
+    order must never be executed. Afterwards the first two rows must still be
+    readable, which is the evidence that each item really owns its transaction.
     """
     ids = [make_order() for _ in range(4)]
-    calls = _patch_transition(
-        monkeypatch,
-        lambda i, _oid: OperationalError("SELECT", {}, Exception("gone"))
-        if i == 2
-        else None,
-    )
+
+    original_transition = order_status_service.transition
+    calls: list[UUID] = []
+
+    async def wrapped_transition(session, **kwargs):
+        index = len(calls)
+        calls.append(kwargs["order_id"])
+        if index == 2:
+            raise OperationalError(
+                "SELECT", {}, Exception("connection lost during transition")
+            )
+        return await original_transition(session, **kwargs)
+
+    monkeypatch.setattr(order_status_service, "transition", wrapped_transition)
 
     body = api_as("admin").post(
-        BASE, json=_body(ids), headers={"Idempotency-Key": "ab-part"}
+        BASE, json=_body(ids), headers={"Idempotency-Key": "r36-real"}
     ).json()
 
-    assert body["aborted"] is True
+    # Batch-level accounting.
+    assert body["succeeded"] == 2
     assert body["processed"] == 3
     assert body["total"] == 4
-    assert len(calls) == 3, "the fourth order must not be executed"
-    assert body["items"][3] if len(body["items"]) > 3 else True
-    # The two committed orders keep their audit rows.
-    assert body["succeeded"] == 2
+    assert body["aborted"] is True
+    assert body["abort_reason"] == "INFRASTRUCTURE_ERROR"
+    assert len(calls) == 3, "the fourth order must never be executed"
+    assert calls == ids[:3]
+
+    # The third order failed before touching the database.
+    assert body["items"][2]["outcome"] == "failed"
+    assert body["items"][2]["error_code"] == "INFRASTRUCTURE_ERROR"
+    assert body["items"][2]["retryable"] is True
+
+    # The first two orders really committed: rows exist and the status moved.
+    for order_id in ids[:2]:
+        assert _counts(query, order_id) == (1, 1, 1)
+        history = query(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == order_id
+            )
+        )
+        assert len(history) == 1
+        assert history[0].to_status == "confirmed"
+        orders = query(select(Order).where(Order.id == order_id))
+        assert len(orders) == 1
+        assert orders[0].status == "confirmed"
+
+    # The aborted and the unexecuted orders wrote nothing.
+    for order_id in ids[2:]:
+        assert _counts(query, order_id) == (0, 0, 0)
+        orders = query(select(Order).where(Order.id == order_id))
+        assert len(orders) == 1
+        assert orders[0].status == "created"
 
 
 def test_unknown_status_without_override_permission_is_denied(
