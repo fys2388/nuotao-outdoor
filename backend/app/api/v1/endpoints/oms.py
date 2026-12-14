@@ -20,7 +20,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1.deps import CurrentPrincipal
 from app.api.v1.endpoints.auth import require_role
@@ -31,6 +31,10 @@ from app.core.workspace import assert_workspace_access, get_workspace_id
 from app.models.order import Order
 from app.schemas.oms import (
     AllowedTransitionsOut,
+    BatchIdempotencyOut,
+    BatchStatusIn,
+    BatchStatusItemOut,
+    BatchStatusOut,
     StatusDimension,
     StatusHistoryItemOut,
     StatusHistoryOut,
@@ -40,7 +44,7 @@ from app.schemas.oms import (
     UnifiedOrderOut,
 )
 from app.schemas.user import UserResponse
-from app.services import oms_service, order_status_service
+from app.services import oms_service, order_batch_service, order_status_service
 
 router = APIRouter(prefix="/oms", tags=["oms 统一订单只读视图"])
 
@@ -139,6 +143,106 @@ _DIMENSION_FIELDS: dict[str, str] = {
     "fulfillment": "fulfillment_status",
 }
 
+
+@router.post(
+    "/orders/batch/status",
+    response_model=BatchStatusOut,
+    status_code=status.HTTP_200_OK,
+    summary="Apply one order status transition to many orders",
+)
+async def transition_order_status_batch(
+    body: BatchStatusIn,
+    session: DbSession,
+    principal: CurrentPrincipal,
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key", max_length=128)
+    ] = None,
+) -> BatchStatusOut:
+    """Apply one transition to up to 100 orders.
+
+    Each order runs in its own session and its own transaction, so a business
+    failure affects only that order. Infrastructure failures, unknown integrity
+    conflicts and uncertain commits abort the batch instead of being reported as
+    ordinary per-item failures.
+
+    Identity and the audit source come from ``principal``. The batch entry needs
+    ``oms.order.batch.status``; every order still passes the service's own
+    permission, workspace and state-machine checks, so this gate never replaces
+    them.
+
+    ``Idempotency-Key`` is a stable seed, not a batch response cache: it derives
+    the audit ``batch_id`` and the per-order keys, but per-order idempotency is
+    the only replay guarantee in this phase.
+    """
+    try:
+        order_batch_service.validate_batch_key(idempotency_key)
+    except order_batch_service.BatchKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    items = [
+        order_batch_service.BatchItemRequest(
+            order_id=item.order_id,
+            idempotency_key=item.idempotency_key,
+        )
+        for item in body.items
+    ]
+
+    # Reuse the request's engine so tests that override ``get_db`` still work,
+    # while each item still gets an isolated session and transaction.
+    factory = async_sessionmaker(session.bind, expire_on_commit=False)
+
+    result = await order_batch_service.transition_batch(
+        factory,
+        principal=principal,
+        items=items,
+        dimension=body.dimension,
+        target_status=body.target_status,
+        expected_current_status=body.expected_current_status,
+        reason=body.reason,
+        metadata=body.metadata,
+        batch_key=idempotency_key,
+        trace_id=get_trace_id(),
+    )
+
+    return BatchStatusOut(
+        batch_id=result.batch_id,
+        batch_key=result.batch_key,
+        batch_id_stable=result.batch_id_stable,
+        retry_safe=result.retry_safe,
+        total=result.total,
+        processed=result.processed,
+        succeeded=result.succeeded,
+        failed=result.failed,
+        uncertain=result.uncertain,
+        skipped=result.skipped,
+        aborted=result.aborted,
+        abort_reason=result.abort_reason.value if result.abort_reason else None,
+        items=[
+            BatchStatusItemOut(
+                order_id=i.order_id,
+                outcome=i.outcome.value,
+                from_status=i.from_status,
+                to_status=i.to_status,
+                history_id=i.history_id,
+                replayed=i.replayed,
+                error_code=i.error_code,
+                http_status=i.http_status,
+                detail=i.detail,
+                retryable=i.retryable,
+            )
+            for i in result.items
+        ],
+        idempotency=BatchIdempotencyOut(
+            per_item=True,
+            batch_response_cache=False,
+            retry_safe=result.retry_safe,
+            batch_id_stable=result.batch_id_stable,
+        ),
+        warnings=result.warnings,
+    )
 
 @router.post(
     "/orders/{order_id}/status",

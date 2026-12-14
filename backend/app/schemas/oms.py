@@ -210,3 +210,114 @@ class AllowedTransitionsOut(BaseModel):
     dimension: str
     current_status: str | None
     allowed: list[str]
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1-B2: batch status operations
+# --------------------------------------------------------------------------- #
+
+BatchItemOutcomeLiteral = Literal["success", "failed", "uncertain", "skipped"]
+
+
+class BatchStatusItemIn(BaseModel):
+    """One order in a batch request.
+
+    ``extra="forbid"`` keeps identity fields (``actor_id``, ``workspace_id``,
+    ``source``, ``operator_verified`` …) out of the payload, exactly as the
+    single-order endpoint does.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: UUID
+    idempotency_key: str | None = Field(
+        default=None,
+        max_length=128,
+        description=(
+            "Per-order idempotency key. When omitted, it is derived from the "
+            "batch key and the order id; when neither exists the request is "
+            "reported as not retry-safe."
+        ),
+    )
+
+
+class BatchStatusIn(BaseModel):
+    """Request body for a batch transition.
+
+    Every order receives the same dimension / target / reason; the per-order
+    permission and business checks still run individually.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[BatchStatusItemIn] = Field(
+        ...,
+        min_length=1,
+        max_length=100,
+        description="At most 100 orders per request.",
+    )
+    dimension: StatusDimension
+    target_status: str = Field(..., max_length=24)
+    expected_current_status: str | None = Field(default=None, max_length=24)
+    reason: str | None = Field(default=None, max_length=2000)
+    metadata: dict[str, str | int | float | bool | None] | None = None
+
+
+class BatchStatusItemOut(BaseModel):
+    """Per-order outcome."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: UUID
+    outcome: BatchItemOutcomeLiteral
+    from_status: str | None = None
+    to_status: str | None = None
+    history_id: UUID | None = None
+    replayed: bool = False
+    error_code: str | None = None
+    http_status: int | None = None
+    detail: str | None = None
+    retryable: bool = False
+
+
+class BatchIdempotencyOut(BaseModel):
+    """What the batch actually guarantees.
+
+    ``per_item`` is the only real guarantee this phase offers;
+    ``batch_response_cache`` is always false and is stated explicitly so a
+    consumer cannot assume batch-wide replay.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    per_item: bool = True
+    batch_response_cache: bool = False
+    retry_safe: bool
+    batch_id_stable: bool
+    note: str = (
+        "Per-order idempotency only; batch-level response caching is not "
+        "implemented in this phase. retry_safe means order-level retry safety, "
+        "not batch-wide atomicity."
+    )
+
+
+class BatchStatusOut(BaseModel):
+    """Aggregate response."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    batch_id: str
+    batch_key: str | None = None
+    batch_id_stable: bool
+    retry_safe: bool
+    total: int
+    processed: int
+    succeeded: int
+    failed: int
+    uncertain: int
+    skipped: int
+    aborted: bool = False
+    abort_reason: str | None = None
+    items: list[BatchStatusItemOut]
+    idempotency: BatchIdempotencyOut
+    warnings: list[str] = Field(default_factory=list)

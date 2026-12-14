@@ -1,0 +1,407 @@
+"""Batch order status transitions (Phase 1-B2).
+
+Orchestrates N single-order transitions, one session and one transaction per
+item. A business failure rolls back only that item and the loop continues;
+infrastructure failures, unknown integrity conflicts and uncertain commits abort
+the batch rather than being disguised as ordinary per-item failures.
+
+Idempotency is **per order**, not per batch: the only guarantee is the existing
+unique index on ``order_status_history``. ``batch_key`` is a stable seed for
+deriving those per-order keys and for a deterministic audit ``batch_id``; it is
+deliberately not a batch response cache.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Final
+from uuid import UUID, uuid4
+
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+
+from app.core.principal import (
+    PERM_OMS_BATCH_STATUS,
+    PermissionDeniedError as PrincipalPermissionDeniedError,
+    Principal,
+)
+from app.services import order_status_service
+from app.services.order_status_service import OrderStatusError
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+logger = logging.getLogger(__name__)
+
+#: Hard cap on one request. Prevents a single call from monopolising the pool.
+MAX_BATCH_ITEMS: Final = 100
+
+#: ``batch_key`` must be non-empty, bounded and free of characters that could
+#: smuggle control sequences into an audit value.
+_BATCH_KEY_RE: Final = re.compile(r"^[A-Za-z0-9_:.\-]{1,128}$")
+
+#: Constraints whose violation the service already translates into a business
+#: error. Anything else is an unknown integrity conflict and aborts the batch.
+KNOWN_BUSINESS_INTEGRITY_CONSTRAINTS: Final[frozenset[str]] = frozenset(
+    {
+        "uq_osh_idempotency",
+        "fk_osh_order_workspace",
+    }
+)
+
+
+class BatchKeyError(ValueError):
+    """``batch_key`` failed validation."""
+
+    code = "INVALID_BATCH_KEY"
+
+
+class BatchItemOutcome(StrEnum):
+    """Per-item result kind."""
+
+    SUCCESS = "success"  # committed (including a replayed request)
+    FAILED = "failed"  # business failure, rolled back, safe to retry
+    UNCERTAIN = "uncertain"  # commit outcome unknown; retry with the same key
+    SKIPPED = "skipped"  # duplicate order inside this batch
+
+
+class BatchAbortReason(StrEnum):
+    """Why the batch stopped early."""
+
+    INFRASTRUCTURE_ERROR = "INFRASTRUCTURE_ERROR"
+    COMMIT_OUTCOME_UNKNOWN = "COMMIT_OUTCOME_UNKNOWN"
+    UNKNOWN_INTEGRITY_ERROR = "UNKNOWN_INTEGRITY_ERROR"
+    UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
+
+
+@dataclass(frozen=True, slots=True)
+class BatchItemRequest:
+    """One item of a batch request."""
+
+    order_id: UUID
+    idempotency_key: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchItemResult:
+    """Outcome of one item."""
+
+    order_id: UUID
+    outcome: BatchItemOutcome
+    from_status: str | None = None
+    to_status: str | None = None
+    history_id: UUID | None = None
+    replayed: bool = False
+    error_code: str | None = None
+    http_status: int | None = None
+    detail: str | None = None
+    retryable: bool = False
+
+
+@dataclass(slots=True)
+class BatchResult:
+    """Aggregate outcome of one batch request."""
+
+    batch_id: str
+    batch_key: str | None
+    batch_id_stable: bool
+    retry_safe: bool
+    total: int
+    processed: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    uncertain: int = 0
+    skipped: int = 0
+    aborted: bool = False
+    abort_reason: BatchAbortReason | None = None
+    items: list[BatchItemResult] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def validate_batch_key(batch_key: str | None) -> None:
+    """Reject an unusable ``batch_key`` before any work starts."""
+    if batch_key is None:
+        return
+    if not _BATCH_KEY_RE.match(batch_key):
+        raise BatchKeyError(
+            "batch_key must be 1-128 characters of [A-Za-z0-9_:.-]"
+        )
+
+
+def derive_batch_id(workspace_id: UUID, batch_key: str) -> str:
+    """Deterministic audit batch id.
+
+    The same ``(workspace_id, batch_key)`` always yields the same value, so a
+    retry reuses the original audit identity and a replayed item can never be
+    attributed to a new batch. Deriving from the workspace also prevents two
+    tenants that happen to pick the same key from sharing an identifier.
+    """
+    blob = f"{workspace_id}:{batch_key}".encode()
+    return f"b_{hashlib.sha256(blob).hexdigest()[:24]}"
+
+
+def resolve_item_key(
+    *, batch_key: str | None, item_key: str | None, order_id: UUID
+) -> str | None:
+    """Per-order idempotency key, or ``None`` when the caller supplied nothing."""
+    if item_key:
+        return item_key
+    if batch_key:
+        return f"{batch_key}:{order_id}"
+    return None
+
+
+def _is_unknown_integrity(exc: IntegrityError) -> bool:
+    """True when the constraint is not one the service already understands."""
+    text = str(exc.orig)
+    return not any(name in text for name in KNOWN_BUSINESS_INTEGRITY_CONSTRAINTS)
+
+
+async def transition_batch(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    principal: Principal,
+    items: list[BatchItemRequest],
+    dimension: str,
+    target_status: str,
+    expected_current_status: str | None = None,
+    reason: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    batch_key: str | None = None,
+    trace_id: str | None = None,
+) -> BatchResult:
+    """Apply one transition to many orders.
+
+    Entry permission plus the service's own per-item checks; the batch gate never
+    replaces them. Execution is sequential and capped at :data:`MAX_BATCH_ITEMS`.
+    """
+    principal.require(PERM_OMS_BATCH_STATUS)
+    validate_batch_key(batch_key)
+
+    if not items:
+        raise ValueError("items must not be empty")
+    if len(items) > MAX_BATCH_ITEMS:
+        raise ValueError(f"at most {MAX_BATCH_ITEMS} items per batch")
+
+    workspace_id = principal.workspace_id
+    if batch_key:
+        batch_id = derive_batch_id(workspace_id, batch_key)
+        batch_id_stable = True
+    else:
+        batch_id = f"b_{uuid4().hex[:24]}"
+        batch_id_stable = False
+
+    # Order-level retry safety: at least one key source must exist for every item.
+    retry_safe = bool(batch_key) or all(i.idempotency_key for i in items)
+
+    result = BatchResult(
+        batch_id=batch_id,
+        batch_key=batch_key,
+        batch_id_stable=batch_id_stable,
+        retry_safe=retry_safe,
+        total=len(items),
+    )
+    if not retry_safe:
+        result.warnings.append("NO_IDEMPOTENCY_KEY")
+
+    seen: set[UUID] = set()
+
+    for item in items:
+        if item.order_id in seen:
+            result.items.append(
+                BatchItemResult(
+                    order_id=item.order_id,
+                    outcome=BatchItemOutcome.SKIPPED,
+                    error_code="DUPLICATE_IN_BATCH",
+                    detail="the same order appears more than once in this batch",
+                )
+            )
+            result.skipped += 1
+            result.processed += 1
+            continue
+        seen.add(item.order_id)
+
+        item_key = resolve_item_key(
+            batch_key=batch_key,
+            item_key=item.idempotency_key,
+            order_id=item.order_id,
+        )
+
+        async with session_factory() as session:
+            try:
+                outcome = await order_status_service.transition(
+                    session,
+                    principal=principal,
+                    order_id=item.order_id,
+                    dimension=dimension,
+                    target_status=target_status,
+                    expected_current_status=expected_current_status,
+                    reason=reason,
+                    metadata=metadata,
+                    idempotency_key=item_key,
+                    trace_id=trace_id,
+                    batch_id=batch_id,
+                )
+            except PrincipalPermissionDeniedError as exc:
+                # Authorisation failure for this order: a business-style denial
+                # that must not abort the batch.
+                await session.rollback()
+                result.items.append(
+                    BatchItemResult(
+                        order_id=item.order_id,
+                        outcome=BatchItemOutcome.FAILED,
+                        error_code=exc.code,
+                        http_status=403,
+                        detail=str(exc),
+                    )
+                )
+                result.failed += 1
+                result.processed += 1
+                continue
+            except OrderStatusError as exc:
+                # Category A: business failure. Only this item is affected.
+                await session.rollback()
+                result.items.append(
+                    BatchItemResult(
+                        order_id=item.order_id,
+                        outcome=BatchItemOutcome.FAILED,
+                        error_code=exc.code,
+                        http_status=exc.http_status,
+                        detail=str(exc),
+                    )
+                )
+                result.failed += 1
+                result.processed += 1
+                continue
+            except IntegrityError as exc:
+                await session.rollback()
+                if _is_unknown_integrity(exc):
+                    # Category C-ish: an integrity conflict the service does not
+                    # understand must not be sold as a business failure.
+                    logger.error(
+                        "batch unknown integrity error: batch_id=%s order=%s trace=%s",
+                        batch_id,
+                        item.order_id,
+                        trace_id,
+                        exc_info=True,
+                    )
+                    result.items.append(
+                        BatchItemResult(
+                            order_id=item.order_id,
+                            outcome=BatchItemOutcome.UNCERTAIN,
+                            error_code=BatchAbortReason.UNKNOWN_INTEGRITY_ERROR.value,
+                            detail=type(exc).__name__,
+                            retryable=True,
+                        )
+                    )
+                    result.uncertain += 1
+                    result.processed += 1
+                    result.aborted = True
+                    result.abort_reason = BatchAbortReason.UNKNOWN_INTEGRITY_ERROR
+                    break
+                # Known constraint: treat as a business failure and continue.
+                result.items.append(
+                    BatchItemResult(
+                        order_id=item.order_id,
+                        outcome=BatchItemOutcome.FAILED,
+                        error_code="INTEGRITY_VIOLATION",
+                        detail=type(exc).__name__,
+                    )
+                )
+                result.failed += 1
+                result.processed += 1
+                continue
+            except (OperationalError, DBAPIError) as exc:
+                # Category B: the database is not healthy. Abort instead of
+                # pretending each order failed on its own merits.
+                await session.rollback()
+                logger.error(
+                    "batch infrastructure error: batch_id=%s order=%s trace=%s",
+                    batch_id,
+                    item.order_id,
+                    trace_id,
+                    exc_info=True,
+                )
+                result.items.append(
+                    BatchItemResult(
+                        order_id=item.order_id,
+                        outcome=BatchItemOutcome.FAILED,
+                        error_code=BatchAbortReason.INFRASTRUCTURE_ERROR.value,
+                        detail=type(exc).__name__,
+                        retryable=True,
+                    )
+                )
+                result.failed += 1
+                result.processed += 1
+                result.aborted = True
+                result.abort_reason = BatchAbortReason.INFRASTRUCTURE_ERROR
+                break
+            except Exception as exc:
+                # Category D: never swallow a programming error.
+                await session.rollback()
+                logger.error(
+                    "batch unexpected error: batch_id=%s order=%s trace=%s",
+                    batch_id,
+                    item.order_id,
+                    trace_id,
+                    exc_info=True,
+                )
+                result.items.append(
+                    BatchItemResult(
+                        order_id=item.order_id,
+                        outcome=BatchItemOutcome.UNCERTAIN,
+                        error_code=BatchAbortReason.UNEXPECTED_ERROR.value,
+                        detail=type(exc).__name__,
+                        retryable=True,
+                    )
+                )
+                result.uncertain += 1
+                result.processed += 1
+                result.aborted = True
+                result.abort_reason = BatchAbortReason.UNEXPECTED_ERROR
+                break
+
+            try:
+                await session.commit()
+            except Exception:
+                # The commit may or may not have been applied. Never claim the
+                # item failed; report uncertainty and stop using this session.
+                logger.error(
+                    "batch commit outcome unknown: batch_id=%s order=%s trace=%s",
+                    batch_id,
+                    item.order_id,
+                    trace_id,
+                    exc_info=True,
+                )
+                result.items.append(
+                    BatchItemResult(
+                        order_id=item.order_id,
+                        outcome=BatchItemOutcome.UNCERTAIN,
+                        error_code=BatchAbortReason.COMMIT_OUTCOME_UNKNOWN.value,
+                        detail="commit raised; the transaction may or may not be applied",
+                        retryable=True,
+                    )
+                )
+                result.uncertain += 1
+                result.processed += 1
+                result.aborted = True
+                result.abort_reason = BatchAbortReason.COMMIT_OUTCOME_UNKNOWN
+                break
+
+            result.items.append(
+                BatchItemResult(
+                    order_id=item.order_id,
+                    outcome=BatchItemOutcome.SUCCESS,
+                    from_status=outcome.from_status,
+                    to_status=outcome.to_status,
+                    history_id=outcome.history_id,
+                    replayed=outcome.replayed,
+                )
+            )
+            result.succeeded += 1
+            result.processed += 1
+
+    return result
