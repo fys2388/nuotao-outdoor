@@ -678,6 +678,14 @@ async def transition(
                 idempotency_key=idempotency_key,
             )
             if existing is not None:
+                # Same ordering as the ordinary replay path: the winner's
+                # permissions are re-checked from the persisted row before its
+                # hash is compared. A concurrent loser that lacks the original
+                # transition's permissions therefore learns nothing: it cannot
+                # probe the key with a different body (409) and cannot obtain a
+                # replay (200).
+                _require_permissions_for_recorded_transition(principal, existing)
+
                 stored = (existing.audit_metadata or {}).get("payload_hash")
                 if stored and stored != fingerprint:
                     raise IdempotencyKeyReusedError(

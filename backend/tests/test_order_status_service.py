@@ -1255,3 +1255,145 @@ def test_allowed_transitions_is_advisory_only():
     assert svc.allowed_transitions("order", "unknown") == []
     # refunded never appears as a legal order transition
     assert "refunded" not in svc.allowed_transitions("order", "shipped")
+
+
+# --------------------------------------------------------------------------- #
+# B1-R3: the IntegrityError recovery path must re-check permissions too
+#
+# Reaching this branch requires two real connections and a genuine unique-index
+# collision. The winner takes the row lock and flushes its audit row but has not
+# committed; the loser therefore cannot see that row through the ordinary replay
+# query and instead collides on insert once the winner commits.
+#
+# A same-payload loser cannot reach the branch by construction: after the winner
+# commits, the loser's own ``SELECT ... FOR UPDATE`` observes the new status and
+# the state machine rejects ``fulfilling -> fulfilling`` before any insert. The
+# different-target variant below is the reachable shape, and it exercises the
+# exact code path the review asked about (hash comparison and replay after an
+# IntegrityError).
+# --------------------------------------------------------------------------- #
+
+
+async def _race_on_integrity_error(
+    order_id,
+    *,
+    loser_principal,
+    loser_target: str,
+    key: str,
+):
+    """Force a unique-index collision and report how the loser was handled.
+
+    Returns ``(winner_status, loser_status)`` where loser_status is ``denied``,
+    ``replayed``, ``reused`` or ``error:<Type>``.
+    """
+    url = os.environ["TEST_DATABASE_URL"]
+    engine = create_async_engine(url)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        admin = _principal(role="admin", user_id="admin-r3")
+
+        async def winner():
+            async with factory() as s:
+                try:
+                    await svc.transition(
+                        s,
+                        principal=admin,
+                        order_id=order_id,
+                        dimension="order",
+                        target_status="fulfilling",
+                        expected_current_status="failed",
+                        metadata={"failure_reason": "stock_unavailable"},
+                        idempotency_key=key,
+                    )
+                    # Hold the transaction open so the loser blocks on the unique
+                    # index rather than reading a committed row.
+                    await asyncio.sleep(0.35)
+                    await s.commit()
+                    return "ok"
+                except Exception as exc:  # pragma: no cover - diagnostic
+                    await s.rollback()
+                    return f"error:{type(exc).__name__}"
+
+        async def loser():
+            await asyncio.sleep(0.12)
+            async with factory() as s:
+                try:
+                    await svc.transition(
+                        s,
+                        principal=loser_principal,
+                        order_id=order_id,
+                        dimension="order",
+                        target_status=loser_target,
+                        # No expected_current_status: the point is to reach the
+                        # insert, not to fail on a stale snapshot.
+                        metadata=None,
+                        idempotency_key=key,
+                    )
+                    await s.commit()
+                    return "replayed"
+                except PermissionDeniedError:
+                    await s.rollback()
+                    return "denied"
+                except svc.IdempotencyKeyReusedError:
+                    await s.rollback()
+                    return "reused"
+                except Exception as exc:  # pragma: no cover - diagnostic
+                    await s.rollback()
+                    return f"error:{type(exc).__name__}"
+
+        return await asyncio.gather(winner(), loser())
+    finally:
+        await engine.dispose()
+
+
+async def _seed_failed_order() -> UUID:
+    url = os.environ["TEST_DATABASE_URL"]
+    engine = create_async_engine(url)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as seed:
+            order = await _make_order(seed, status="failed")
+            await seed.commit()
+            return order.id
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.skipif(
+    not _is_postgres(),
+    reason="the unique-index collision needs two real PostgreSQL connections",
+)
+async def test_integrity_error_path_denies_unauthorised_loser():
+    """A concurrent loser without recover_failed gets 403, never 409."""
+    order_id = await _seed_failed_order()
+    operator = _principal(role="operator", user_id="op-r3a")
+
+    winner_status, loser_status = await _race_on_integrity_error(
+        order_id,
+        loser_principal=operator,
+        loser_target="shipped",
+        key="R3-K-UNAUTH",
+    )
+
+    assert winner_status == "ok"
+    assert loser_status == "denied"
+
+
+@pytest.mark.skipif(
+    not _is_postgres(),
+    reason="the unique-index collision needs two real PostgreSQL connections",
+)
+async def test_integrity_error_path_keeps_409_for_authorised_loser():
+    """An authorised loser keeps the original conflict contract."""
+    order_id = await _seed_failed_order()
+    admin = _principal(role="admin", user_id="admin-r3b")
+
+    winner_status, loser_status = await _race_on_integrity_error(
+        order_id,
+        loser_principal=admin,
+        loser_target="shipped",
+        key="R3-K-AUTH",
+    )
+
+    assert winner_status == "ok"
+    assert loser_status == "reused"
