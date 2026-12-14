@@ -18,7 +18,7 @@ The rules this module exists to enforce:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -71,10 +71,15 @@ _ADMIN_PERMISSIONS: frozenset[str] = _OPERATOR_PERMISSIONS | frozenset(
 
 #: Role → permission set. ``admin`` is the only role that may reopen a failed
 #: order or resolve an unknown status; ``operations`` runs the normal lifecycle.
+#: ``system`` and ``integration`` are machine identities: they get the ordinary
+#: lifecycle but never the two human-only permissions, which the constructor
+#: strips regardless of what is listed here.
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "admin": _ADMIN_PERMISSIONS,
     "operations": _OPERATOR_PERMISSIONS,
     "operator": _OPERATOR_PERMISSIONS,
+    "system": _OPERATOR_PERMISSIONS,
+    "integration": _OPERATOR_PERMISSIONS,
     "viewer": frozenset({PERM_OMS_STATUS_READ}),
 }
 
@@ -99,22 +104,66 @@ class PermissionDeniedError(Exception):
         self.actor_id = actor_id
 
 
-@dataclass(frozen=True, slots=True)
+#: Sentinel that only this module holds. Constructing a :class:`Principal`
+#: without it is a programming error, which keeps the permission set out of
+#: reach of any code that merely imports the class.
+_SEAL: object = object()
+
+#: Permissions that a non-human principal may never hold, enforced at
+#: construction so a worker cannot be handed a human decision by accident.
+_HUMAN_ONLY: frozenset[str] = frozenset(
+    {PERM_OMS_RECOVER_FAILED, PERM_OMS_MANUAL_OVERRIDE}
+)
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class Principal:
     """A verified caller.
 
-    Instances are built only by :func:`principal_from_user` (or an equivalent
-    trusted adapter such as the webhook authenticator). Business services accept
-    a ``Principal`` instead of loose ``actor_id`` / ``actor_type`` / ``source``
-    arguments precisely so those values cannot be spoofed from a request body.
+    ``__init__`` refuses to run without the module-private seal, and the
+    permission set is *derived* from ``roles`` rather than accepted as an
+    argument. Both choices make the obvious spoof — ``Principal(permissions=
+    {PERM_OMS_MANUAL_OVERRIDE})`` — fail loudly instead of silently granting
+    authority.
+
+    Instances are produced by :func:`principal_from_user`,
+    :func:`principal_from_system` or :func:`principal_from_integration`; the
+    FastAPI layer (1-B1) builds them from the verified token only.
     """
 
     actor_id: str
     actor_type: ActorType
     workspace_id: UUID
-    roles: frozenset[str] = field(default_factory=frozenset)
-    permissions: frozenset[str] = field(default_factory=frozenset)
-    channel: str = CHANNEL_API
+    roles: frozenset[str]
+    permissions: frozenset[str]
+    channel: str
+
+    def __init__(
+        self,
+        *,
+        actor_id: str,
+        actor_type: ActorType,
+        workspace_id: UUID,
+        roles: frozenset[str],
+        channel: str,
+        _seal: object,
+    ) -> None:
+        if _seal is not _SEAL:
+            raise TypeError(
+                "Principal cannot be constructed directly; use "
+                "principal_from_user / principal_from_system / "
+                "principal_from_integration"
+            )
+        granted = permissions_for_roles(roles)
+        if actor_type is not ActorType.USER:
+            # A worker or integration is never allowed to hold a human decision.
+            granted = granted - _HUMAN_ONLY
+        object.__setattr__(self, "actor_id", actor_id)
+        object.__setattr__(self, "actor_type", actor_type)
+        object.__setattr__(self, "workspace_id", workspace_id)
+        object.__setattr__(self, "roles", frozenset(roles))
+        object.__setattr__(self, "permissions", granted)
+        object.__setattr__(self, "channel", channel)
 
     def has(self, permission: str) -> bool:
         return permission in self.permissions
@@ -122,6 +171,11 @@ class Principal:
     def require(self, permission: str) -> None:
         if permission not in self.permissions:
             raise PermissionDeniedError(permission, actor_id=self.actor_id)
+
+    def require_all(self, *permissions: str) -> None:
+        """Every listed permission is required, not merely one of them."""
+        for permission in permissions:
+            self.require(permission)
 
     def require_any(self, *permissions: str) -> None:
         if not any(p in self.permissions for p in permissions):
@@ -137,10 +191,33 @@ class Principal:
 
 
 def permissions_for_roles(roles: frozenset[str] | set[str]) -> frozenset[str]:
+    """Map roles to permissions.
+
+    An unrecognised role grants nothing, so a typo or an attacker-supplied role
+    string cannot widen access.
+    """
     granted: set[str] = set()
     for role in roles:
-        granted.update(ROLE_PERMISSIONS.get(role.lower(), frozenset()))
+        granted.update(ROLE_PERMISSIONS.get(str(role).lower(), frozenset()))
     return frozenset(granted)
+
+
+def _build(
+    *,
+    actor_id: str,
+    actor_type: ActorType,
+    workspace_id: UUID,
+    roles: frozenset[str],
+    channel: str,
+) -> Principal:
+    return Principal(
+        actor_id=actor_id,
+        actor_type=actor_type,
+        workspace_id=workspace_id,
+        roles=roles,
+        channel=channel,
+        _seal=_SEAL,
+    )
 
 
 def principal_from_user(
@@ -149,24 +226,20 @@ def principal_from_user(
     role: str | None,
     workspace_id: UUID,
     channel: str = CHANNEL_API,
-    extra_permissions: frozenset[str] | None = None,
 ) -> Principal:
     """Build a principal from the authenticated user record.
 
-    ``role`` is the value stored on the user row after token verification; it is
-    never taken from the request. Additional permissions may be layered on by a
-    caller that has already verified something more specific.
+    ``user_id``, ``role`` and ``workspace_id`` must come from the verified token
+    (or the server-side user row it resolved to) — never from a request body,
+    query string or custom header. ``role`` drives the permission set; there is
+    no parameter for permissions themselves.
     """
-    roles = frozenset({role.lower()}) if role else frozenset({"viewer"})
-    permissions = permissions_for_roles(roles)
-    if extra_permissions:
-        permissions = permissions | extra_permissions
-    return Principal(
+    roles = frozenset({(role or "").lower()}) if role else frozenset()
+    return _build(
         actor_id=str(user_id),
         actor_type=ActorType.USER,
         workspace_id=workspace_id,
         roles=roles,
-        permissions=permissions,
         channel=channel,
     )
 
@@ -177,25 +250,19 @@ def principal_from_system(
     workspace_id: UUID,
     actor_type: ActorType = ActorType.SYSTEM,
     channel: str = CHANNEL_SYSTEM,
-    permissions: frozenset[str] | None = None,
+    roles: frozenset[str] | None = None,
 ) -> Principal:
     """Build a principal for a server-side worker (sync job, consumer).
 
-    A system principal never receives the manual-override or recovery
-    permissions: those belong to a human decision.
+    Human-only permissions are stripped during construction, so passing a role
+    that would otherwise grant them has no effect.
     """
-    granted = (
-        permissions
-        if permissions is not None
-        else frozenset({PERM_OMS_STATUS_UPDATE, PERM_OMS_STATUS_READ})
-    )
-    granted = granted - {PERM_OMS_RECOVER_FAILED, PERM_OMS_MANUAL_OVERRIDE}
-    return Principal(
+    effective_roles = roles if roles is not None else frozenset({actor_type.value})
+    return _build(
         actor_id=name,
         actor_type=actor_type,
         workspace_id=workspace_id,
-        roles=frozenset({actor_type.value}),
-        permissions=granted,
+        roles=frozenset(effective_roles),
         channel=channel,
     )
 
@@ -205,20 +272,14 @@ def principal_from_integration(
     name: str,
     workspace_id: UUID,
     channel: str = CHANNEL_WEBHOOK,
-    permissions: frozenset[str] | None = None,
+    roles: frozenset[str] | None = None,
 ) -> Principal:
     """Build a principal for a verified external webhook."""
-    granted = (
-        permissions
-        if permissions is not None
-        else frozenset({PERM_OMS_STATUS_UPDATE, PERM_OMS_STATUS_READ})
-    )
-    granted = granted - {PERM_OMS_RECOVER_FAILED, PERM_OMS_MANUAL_OVERRIDE}
-    return Principal(
+    effective_roles = roles if roles is not None else frozenset({"integration"})
+    return _build(
         actor_id=name,
         actor_type=ActorType.INTEGRATION,
         workspace_id=workspace_id,
-        roles=frozenset({"integration"}),
-        permissions=granted,
+        roles=frozenset(effective_roles),
         channel=channel,
     )

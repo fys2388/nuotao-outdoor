@@ -42,6 +42,7 @@ from app.core.principal import (
     ActorType,
     PermissionDeniedError,
     Principal,
+    principal_from_integration,
     principal_from_system,
     principal_from_user,
 )
@@ -706,11 +707,13 @@ async def test_manual_override_requires_user_actor_and_reason(db_session):
             reason="ordinary operator attempt",
         )
 
-    # An agent principal can never resolve it either.
+    # An agent principal holds no status-update permission at all, so it is
+    # refused before the unknown check is even reached.
     agent = principal_from_system(
         name="agent-1", workspace_id=WORKSPACE, actor_type=ActorType.AGENT
     )
-    with pytest.raises(svc.ManualInterventionRequiredError):
+    assert not agent.has("oms.order.status.update")
+    with pytest.raises(PermissionDeniedError):
         await svc.transition(
             db_session,
             principal=agent,
@@ -1047,6 +1050,190 @@ async def test_status_history_requires_read_permission(db_session):
     denied = _principal(role="nobody", user_id="nobody-1")
     with pytest.raises(PermissionDeniedError):
         await svc.list_status_history(db_session, principal=denied, order_id=order.id)
+
+
+# --------------------------------------------------------------------------- #
+# R1: permission requirements are fixed by the service
+# --------------------------------------------------------------------------- #
+
+
+async def test_transition_does_not_accept_a_caller_chosen_permission(db_session):
+    """A caller must not be able to lower the requirement via an argument."""
+    order = await _make_order(db_session)
+
+    with pytest.raises(TypeError):
+        await svc.transition(  # type: ignore[call-arg]
+            db_session,
+            principal=ADMIN,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+            required_permission="oms.order.status.read",
+        )
+    await db_session.rollback()
+
+
+async def test_recovery_needs_both_update_and_recover_permissions(
+    db_session, monkeypatch
+):
+    """A principal holding only the recovery permission cannot recover."""
+    from app.core import principal as principal_module
+
+    monkeypatch.setitem(
+        principal_module.ROLE_PERMISSIONS,
+        "recovery_only",
+        frozenset({PERM_OMS_RECOVER_FAILED}),
+    )
+    recovery_only = _principal(role="recovery_only", user_id="recovery-1")
+    assert recovery_only.has(PERM_OMS_RECOVER_FAILED)
+    assert not recovery_only.has("oms.order.status.update")
+
+    order = await _make_order(db_session, status="failed")
+
+    with pytest.raises(PermissionDeniedError):
+        await svc.recover_failed(
+            db_session,
+            principal=recovery_only,
+            order_id=order.id,
+            failure_reason="stock_unavailable",
+        )
+    await db_session.rollback()
+
+
+async def test_manual_override_needs_both_update_and_override_permissions(
+    db_session, monkeypatch
+):
+    """A principal holding only the override permission cannot override."""
+    from app.core import principal as principal_module
+
+    monkeypatch.setitem(
+        principal_module.ROLE_PERMISSIONS,
+        "override_only",
+        frozenset({PERM_OMS_MANUAL_OVERRIDE}),
+    )
+    override_only = _principal(role="override_only", user_id="override-1")
+    assert override_only.has(PERM_OMS_MANUAL_OVERRIDE)
+    assert not override_only.has("oms.order.status.update")
+
+    order = await _make_order(db_session, status="unknown")
+
+    with pytest.raises(PermissionDeniedError):
+        await svc.transition(
+            db_session,
+            principal=override_only,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+            reason="attempt with override only",
+        )
+    await db_session.rollback()
+
+
+async def test_permission_denied_writes_nothing(db_session):
+    order = await _make_order(db_session)
+    order_id = order.id
+
+    with pytest.raises(PermissionDeniedError):
+        await svc.transition(
+            db_session,
+            principal=VIEWER,
+            order_id=order_id,
+            dimension="order",
+            target_status="confirmed",
+        )
+    await db_session.rollback()
+
+    fresh = await db_session.get(Order, order_id)
+    if fresh is not None:
+        await db_session.refresh(fresh)
+        assert fresh.status == "created"
+    assert (
+        await db_session.execute(
+            select(OrderStatusHistory).where(OrderStatusHistory.order_id == order_id)
+        )
+    ).scalars().all() == []
+    assert (
+        await db_session.execute(
+            select(OperationLog).where(OperationLog.target_id == str(order_id))
+        )
+    ).scalars().all() == []
+    assert (
+        await db_session.execute(
+            select(OutboxEvent).where(OutboxEvent.aggregate_id == str(order_id))
+        )
+    ).scalars().all() == []
+
+
+# --------------------------------------------------------------------------- #
+# R2: Principal construction boundary
+# --------------------------------------------------------------------------- #
+
+
+def test_principal_cannot_be_constructed_directly():
+    """The obvious spoof — passing an admin permission set — must fail."""
+    with pytest.raises(TypeError):
+        Principal(  # type: ignore[call-arg]
+            actor_id="someone",
+            actor_type=ActorType.USER,
+            workspace_id=WORKSPACE,
+            roles=frozenset({"admin"}),
+            channel="api",
+        )
+
+    with pytest.raises(TypeError):
+        Principal(  # type: ignore[call-arg]
+            actor_id="someone",
+            actor_type=ActorType.USER,
+            workspace_id=WORKSPACE,
+            roles=frozenset({"admin"}),
+            permissions=frozenset({PERM_OMS_MANUAL_OVERRIDE}),
+            channel="api",
+        )
+
+
+def test_unknown_role_grants_nothing():
+    ghost = principal_from_user(
+        user_id="ghost", role="superuser", workspace_id=WORKSPACE
+    )
+    assert ghost.permissions == frozenset()
+    for perm in (
+        PERM_OMS_MANUAL_OVERRIDE,
+        PERM_OMS_RECOVER_FAILED,
+        "oms.order.status.update",
+        "oms.order.status.read",
+    ):
+        assert not ghost.has(perm)
+
+
+def test_system_and_integration_never_hold_human_permissions():
+    """Even if a caller passes an admin role, the constructor strips them."""
+    worker = principal_from_system(
+        name="worker", workspace_id=WORKSPACE, roles=frozenset({"admin"})
+    )
+    assert not worker.has(PERM_OMS_RECOVER_FAILED)
+    assert not worker.has(PERM_OMS_MANUAL_OVERRIDE)
+
+    hook = principal_from_integration(
+        name="wc-webhook", workspace_id=WORKSPACE, roles=frozenset({"admin"})
+    )
+    assert not hook.has(PERM_OMS_RECOVER_FAILED)
+    assert not hook.has(PERM_OMS_MANUAL_OVERRIDE)
+
+
+def test_permissions_follow_the_role_mapping_not_the_caller():
+    """The permission set is derived, so a role string is the only lever."""
+    admin = principal_from_user(user_id="a", role="admin", workspace_id=WORKSPACE)
+    operator = principal_from_user(
+        user_id="b", role="operations", workspace_id=WORKSPACE
+    )
+    assert admin.has(PERM_OMS_RECOVER_FAILED)
+    assert not operator.has(PERM_OMS_RECOVER_FAILED)
+    assert operator.has("oms.order.status.update")
+    # Same role string ⇒ same permission set regardless of who asks.
+    again = principal_from_user(
+        user_id="c", role="OPERATIONS", workspace_id=WORKSPACE
+    )
+    assert again.permissions == operator.permissions
 
 
 # --------------------------------------------------------------------------- #

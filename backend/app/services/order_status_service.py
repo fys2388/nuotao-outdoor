@@ -419,7 +419,6 @@ async def transition(
     trace_id: str | None = None,
     metadata: dict[str, Any] | None = None,
     batch_id: str | None = None,
-    required_permission: str = PERM_OMS_STATUS_UPDATE,
 ) -> TransitionResult:
     """Apply one status transition inside the caller's transaction.
 
@@ -427,6 +426,11 @@ async def transition(
     authentication layer built from the verified session. Nothing about *who*
     called this is accepted from the request, so ``actor_type``, ``actor_id``
     and ``source`` cannot be spoofed by a payload.
+
+    Permission requirements are fixed by this function and cannot be lowered by
+    a caller: an ordinary transition always needs
+    :data:`PERM_OMS_STATUS_UPDATE`, and the two special edges additionally need
+    their own permission (recovery, manual override).
 
     Permission is checked *before* an idempotency replay: a replayed key must not
     let a caller who has since lost access read a historical result.
@@ -443,7 +447,7 @@ async def transition(
     actor_id = principal.actor_id
     source = principal.audit_source
 
-    principal.require(required_permission)
+    principal.require(PERM_OMS_STATUS_UPDATE)
 
     _validate_enums(
         dimension=dimension,
@@ -681,16 +685,18 @@ async def recover_failed(
     """Move a failed order back to ``fulfilling`` under explicit constraints.
 
     This is the only sanctioned way to reopen a failed order. Authority comes
-    from ``principal``: the caller must hold :data:`PERM_OMS_RECOVER_FAILED`,
-    which the role table grants to ``admin`` only. There is no boolean the caller
-    can set to claim the permission.
+    from ``principal``: it must hold **both**
+    :data:`PERM_OMS_STATUS_UPDATE` (it is a status change) and
+    :data:`PERM_OMS_RECOVER_FAILED` (it is a recovery). The role table grants the
+    latter to ``admin`` only. There is no boolean or parameter the caller can set
+    to claim either permission.
 
     A machine-readable ``failure_reason`` from :data:`RECOVERABLE_FAILURE_REASONS`
     is required. The underlying ``transition`` call still takes the
     workspace-scoped row lock, re-runs the business rules, and writes the audit
     row, operation log and outbox event in the same transaction.
     """
-    principal.require(PERM_OMS_RECOVER_FAILED)
+    principal.require_all(PERM_OMS_STATUS_UPDATE, PERM_OMS_RECOVER_FAILED)
 
     if not (failure_reason or "").strip():
         raise MissingFailureReasonError(
@@ -716,7 +722,6 @@ async def recover_failed(
         request_id=request_id,
         trace_id=trace_id,
         metadata=merged,
-        required_permission=PERM_OMS_RECOVER_FAILED,
     )
 
 
