@@ -112,3 +112,101 @@ class UnifiedOrderListOut(BaseModel):
         default=False,
         description="True when at least one source failed; totals then exclude it",
     )
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1-B1: order status operations (write side)
+# --------------------------------------------------------------------------- #
+
+StatusDimension = Literal["order", "payment", "fulfillment"]
+
+
+class StatusTransitionIn(BaseModel):
+    """Request body for one status transition.
+
+    ``extra="forbid"`` is deliberate: ``actor_id``, ``actor_type``,
+    ``workspace_id``, ``roles``, ``permissions``, ``source`` and
+    ``operator_verified`` are **not** accepted here, so a caller cannot try to
+    smuggle an identity claim. Identity and the audit source come from the
+    verified :class:`~app.core.principal.Principal` only.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    dimension: StatusDimension
+    target_status: str = Field(..., max_length=24)
+    expected_current_status: str | None = Field(
+        default=None,
+        max_length=24,
+        description=(
+            "Optimistic guard: the status the caller believes is current. "
+            "A mismatch returns 409 so a stale screen cannot overwrite a "
+            "concurrent change."
+        ),
+    )
+    reason: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="Human-readable reason; mandatory for a manual override.",
+    )
+    metadata: dict[str, str | int | float | bool | None] | None = Field(
+        default=None,
+        description=(
+            "Business context only (for example tracking_number). Never used "
+            "to identify the caller."
+        ),
+    )
+
+
+class StatusTransitionOut(BaseModel):
+    """Result of an accepted (or replayed) transition."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: UUID
+    dimension: str
+    from_status: str | None
+    to_status: str
+    history_id: UUID
+    trace_id: str | None = None
+    replayed: bool = Field(
+        default=False,
+        description="True when an idempotency key returned a stored result",
+    )
+
+
+class StatusHistoryItemOut(BaseModel):
+    """One append-only audit row."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    dimension: str
+    from_status: str | None
+    to_status: str
+    actor_type: str
+    actor_id: str
+    source: str
+    reason: str | None = None
+    request_id: str | None = None
+    trace_id: str | None = None
+    created_at: datetime
+
+
+class StatusHistoryOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: UUID
+    items: list[StatusHistoryItemOut]
+    limit: int
+
+
+class AllowedTransitionsOut(BaseModel):
+    """Advisory list for the UI. Never an authorization decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: UUID
+    dimension: str
+    current_status: str | None
+    allowed: list[str]

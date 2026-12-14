@@ -141,10 +141,12 @@ class OrderStatusError(Exception):
     """Base class for order status transition failures."""
 
     code = "ORDER_STATUS_ERROR"
+    http_status = 500  # unmapped subclass
 
 
 class InvalidTransitionError(OrderStatusError):
     code = "INVALID_TRANSITION"
+    http_status = 409  # illegal state-machine edge
 
     def __init__(self, *, dimension: str, from_status: str | None, to_status: str) -> None:
         super().__init__(
@@ -157,10 +159,12 @@ class InvalidTransitionError(OrderStatusError):
 
 class UnknownStatusError(OrderStatusError):
     code = "UNKNOWN_STATUS"
+    http_status = 422  # unknown dimension / actor / source / status
 
 
 class StaleOrderStateError(OrderStatusError):
     code = "STALE_ORDER_STATE"
+    http_status = 409  # expected_current_status mismatch
 
     def __init__(self, *, current_status: str | None, expected_status: str) -> None:
         super().__init__(
@@ -173,22 +177,27 @@ class StaleOrderStateError(OrderStatusError):
 
 class IdempotencyKeyReusedError(OrderStatusError):
     code = "IDEMPOTENCY_KEY_REUSED"
+    http_status = 409  # same key, different request
 
 
 class ManualInterventionRequiredError(OrderStatusError):
     code = "MANUAL_INTERVENTION_REQUIRED"
+    http_status = 409  # unknown status needs a human
 
 
 class TrackingRequiredForB2BError(OrderStatusError):
     code = "TRACKING_REQUIRED_FOR_B2B"
+    http_status = 422  # B2B fulfilment needs tracking
 
 
 class OrderNotFoundError(OrderStatusError):
     code = "ORDER_NOT_FOUND"
+    http_status = 404  # absent, or in another workspace
 
 
 class UnrecoverableFailureError(OrderStatusError):
     code = "UNRECOVERABLE_FAILURE"
+    http_status = 422  # failure reason is not recoverable
 
     def __init__(self, *, reason: str | None, recoverable: list[str]) -> None:
         super().__init__(
@@ -200,10 +209,12 @@ class UnrecoverableFailureError(OrderStatusError):
 
 class MissingFailureReasonError(OrderStatusError):
     code = "MISSING_FAILURE_REASON"
+    http_status = 422  # a reason is required
 
 
 class ManualOverrideForbiddenError(OrderStatusError):
     code = "MANUAL_OVERRIDE_FORBIDDEN"
+    http_status = 403  # not a human actor
 
 
 @dataclass(frozen=True, slots=True)

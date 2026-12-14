@@ -17,17 +17,29 @@ from datetime import datetime  # noqa: TC003 - FastAPI resolves query annotation
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.deps import CurrentPrincipal
 from app.api.v1.endpoints.auth import require_role
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.tracing import get_trace_id
 from app.core.workspace import assert_workspace_access, get_workspace_id
-from app.schemas.oms import UnifiedOrderListOut, UnifiedOrderOut
+from app.models.order import Order
+from app.schemas.oms import (
+    AllowedTransitionsOut,
+    StatusDimension,
+    StatusHistoryItemOut,
+    StatusHistoryOut,
+    StatusTransitionIn,
+    StatusTransitionOut,
+    UnifiedOrderListOut,
+    UnifiedOrderOut,
+)
 from app.schemas.user import UserResponse
-from app.services import oms_service
+from app.services import oms_service, order_status_service
 
 router = APIRouter(prefix="/oms", tags=["oms 统一订单只读视图"])
 
@@ -106,6 +118,153 @@ async def list_unified_orders(
         sources=sources,
         source_errors=errors,
         partial=partial,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1-B1: order status operations
+#
+# The router only validates input, resolves the trusted Principal, calls the
+# service and serialises the result. The state machine, the permission
+# requirements, the row lock, the audit row, the operation log and the outbox
+# event all live in ``order_status_service``; nothing here re-implements a
+# business rule. Failures are raised as service errors and mapped to HTTP by the
+# handlers registered in ``app.main``.
+# --------------------------------------------------------------------------- #
+
+_DIMENSION_FIELDS: dict[str, str] = {
+    "order": "status",
+    "payment": "payment_status",
+    "fulfillment": "fulfillment_status",
+}
+
+
+@router.post(
+    "/orders/{order_id}/status",
+    response_model=StatusTransitionOut,
+    status_code=status.HTTP_200_OK,
+    summary="Apply one order status transition",
+)
+async def transition_order_status(
+    order_id: UUID,
+    body: StatusTransitionIn,
+    session: DbSession,
+    principal: CurrentPrincipal,
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key", max_length=128)
+    ] = None,
+) -> StatusTransitionOut:
+    """Move one status dimension of one order to ``target_status``.
+
+    Identity, workspace and the audit ``source`` come from ``principal``; the
+    body cannot carry them. The service enforces the fixed permission chain:
+
+    * an ordinary transition needs ``oms.order.status.update``;
+    * ``failed -> fulfilling`` additionally needs ``oms.order.recover_failed``;
+    * resolving an ``unknown`` status additionally needs
+      ``oms.order.manual_override`` and a reason.
+
+    Repeating a request with the same ``Idempotency-Key`` returns the stored
+    result instead of applying it twice, and a permission check still runs
+    before the replay.
+    """
+    result = await order_status_service.transition(
+        session,
+        principal=principal,
+        order_id=order_id,
+        dimension=body.dimension,
+        target_status=body.target_status,
+        expected_current_status=body.expected_current_status,
+        reason=body.reason,
+        metadata=body.metadata,
+        idempotency_key=idempotency_key,
+        trace_id=get_trace_id(),
+        request_id=idempotency_key,
+    )
+    await session.commit()
+    return StatusTransitionOut(
+        order_id=result.order_id,
+        dimension=result.dimension,
+        from_status=result.from_status,
+        to_status=result.to_status,
+        history_id=result.history_id,
+        trace_id=result.trace_id,
+        replayed=result.replayed,
+    )
+
+
+@router.get(
+    "/orders/{order_id}/status-history",
+    response_model=StatusHistoryOut,
+    summary="List the append-only status audit for one order",
+)
+async def get_order_status_history(
+    order_id: UUID,
+    session: DbSession,
+    principal: CurrentPrincipal,
+    dimension: StatusDimension | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> StatusHistoryOut:
+    rows = await order_status_service.list_status_history(
+        session,
+        principal=principal,
+        order_id=order_id,
+        dimension=dimension,
+        limit=limit,
+    )
+    return StatusHistoryOut(
+        order_id=order_id,
+        limit=limit,
+        items=[
+            StatusHistoryItemOut(
+                id=row.id,
+                dimension=row.dimension,
+                from_status=row.from_status,
+                to_status=row.to_status,
+                actor_type=row.actor_type,
+                actor_id=row.actor_id,
+                source=row.source,
+                reason=row.reason,
+                request_id=row.request_id,
+                trace_id=row.trace_id,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ],
+    )
+
+
+@router.get(
+    "/orders/{order_id}/allowed-transitions",
+    response_model=AllowedTransitionsOut,
+    summary="Advisory next states for the UI (not an authorization decision)",
+)
+async def get_allowed_transitions(
+    order_id: UUID,
+    session: DbSession,
+    principal: CurrentPrincipal,
+    dimension: StatusDimension = "order",
+) -> AllowedTransitionsOut:
+    """Return the legal next states so the UI can render only usable buttons.
+
+    This is advisory. Every ``POST`` re-validates the live row, the workspace,
+    the permissions and the business rules; a caller must never treat this list
+    as proof that an action will be accepted.
+    """
+    principal.require("oms.order.status.read")
+
+    order = await session.get(Order, order_id)
+    if order is None or order.workspace_id != principal.workspace_id:
+        # Absent and foreign-workspace are indistinguishable so existence never
+        # leaks across tenants.
+        raise order_status_service.OrderNotFoundError(str(order_id))
+
+    current = getattr(order, _DIMENSION_FIELDS[dimension])
+    return AllowedTransitionsOut(
+        order_id=order_id,
+        dimension=dimension,
+        current_status=current,
+        allowed=order_status_service.allowed_transitions(dimension, current),
     )
 
 
