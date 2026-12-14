@@ -22,6 +22,7 @@ test is explicitly marked degraded so the limitation is never hidden.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import os
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -33,7 +34,11 @@ from sqlalchemy import (
     text as sa_text,
 )
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from app.core.database import Base
 from app.core.principal import (
@@ -1258,24 +1263,24 @@ def test_allowed_transitions_is_advisory_only():
 
 
 # --------------------------------------------------------------------------- #
-# B1-R3/R4: the IntegrityError recovery path must re-check permissions too
+# B1-R3/R5: the IntegrityError recovery path must re-check permissions too
 #
-# Reaching this branch needs two real PostgreSQL connections and a genuine
-# unique-index collision. The test drives the interleaving with events rather
-# than sleeps, so the branch hit is deterministic:
-#
-#   1. winner takes the row lock, flushes its audit row, and signals ``flushed``;
-#   2. loser waits for ``flushed``, runs the ordinary replay query (which cannot
-#      see the uncommitted row) and signals ``replay_none``;
-#   3. winner waits for ``replay_none`` and commits;
-#   4. loser's insert now collides, so it enters ``except IntegrityError``.
+# The R4 attempt had a real defect: ``_find_replayed`` is called by BOTH sides,
+# so the winner's own lookup set the "loser finished" event and committed
+# immediately, letting the loser take the ordinary replay path. R5 tags each
+# coroutine with a ContextVar so only the loser's lookups are recorded, and the
+# winner waits on an event that only the loser can raise.
 #
 # ``AsyncSession.refresh`` is patched because ``transition`` calls it exactly
-# once, at the top of that branch: a single recorded hit is direct proof that
-# the loser really took the recovery path (and took it exactly once).
+# once, at the top of ``except IntegrityError``: a recorded hit for the loser's
+# session is direct proof that the recovery branch ran.
 # --------------------------------------------------------------------------- #
 
-COMPOSER_FIXED_TARGET = "shipped"
+_CALLER: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "oms_test_caller", default=""
+)
+
+LOSER_TARGET = "shipped"  # fulfilling -> shipped is a legal edge
 
 
 async def _race_deterministic(
@@ -1286,97 +1291,109 @@ async def _race_deterministic(
     key: str,
     monkeypatch,
 ):
-    """Run the race with event-driven interleaving.
+    """Run the race with caller-tagged events.
 
-    Returns ``(winner_status, loser_status, branch_hits, replay_results)``.
+    Returns ``(winner_status, loser_status, loser_replay, loser_branch_hits)``
+    where ``loser_replay`` only contains the loser's own lookups and
+    ``loser_branch_hits`` counts ``refresh`` calls made by the loser.
     """
     url = os.environ["TEST_DATABASE_URL"]
     engine = create_async_engine(url)
     factory = async_sessionmaker(engine, expire_on_commit=False)
 
     flushed = asyncio.Event()
-    replay_none = asyncio.Event()
-    branch_hits: list[str] = []
-    replay_results: list[bool] = []
+    loser_replay_none = asyncio.Event()
+    loser_replay: list[bool] = []
+    loser_branch_hits: list[int] = []
+    winner_replay: list[bool] = []
 
     real_find = svc._find_replayed
-    real_require = svc._require_permissions_for_recorded_transition
+    real_refresh = AsyncSession.refresh
 
     async def tracking_find(*args, **kwargs):
         found = await real_find(*args, **kwargs)
-        replay_results.append(found is not None)
-        if len(replay_results) == 1 and found is None:
-            replay_none.set()
+        who = _CALLER.get()
+        if who == "loser":
+            loser_replay.append(found is not None)
+            # Only the loser's own first lookup may release the winner.
+            if len(loser_replay) == 1 and found is None:
+                loser_replay_none.set()
+        elif who == "winner":
+            winner_replay.append(found is not None)
         return found
 
-    def tracking_require(principal, record):
-        # Only reached when a persisted row was found, i.e. from the ordinary
-        # replay path or from ``except IntegrityError``. A second
-        # ``_find_replayed`` call followed by exactly one hit is therefore the
-        # recovery branch.
-        branch_hits.append(record.dimension)
-        return real_require(principal, record)
+    async def tracking_refresh(self, instance, *args, **kwargs):
+        if _CALLER.get() == "loser":
+            loser_branch_hits.append(1)
+        return await real_refresh(self, instance, *args, **kwargs)
 
     monkeypatch.setattr(svc, "_find_replayed", tracking_find)
-    monkeypatch.setattr(svc, "_require_permissions_for_recorded_transition", tracking_require)
+    monkeypatch.setattr(AsyncSession, "refresh", tracking_refresh)
 
-    admin = _principal(role="admin", user_id="admin-r4")
+    admin = _principal(role="admin", user_id="admin-r5")
 
     async def winner():
-        async with factory() as s:
-            try:
-                await svc.transition(
-                    s,
-                    principal=admin,
-                    order_id=order_id,
-                    dimension="order",
-                    target_status="fulfilling",
-                    expected_current_status="failed",
-                    metadata={"failure_reason": "stock_unavailable"},
-                    idempotency_key=key,
-                )
-                flushed.set()
-                # Do not commit until the loser has observed an empty replay.
-                await asyncio.wait_for(replay_none.wait(), timeout=10)
-                await s.commit()
-                return "ok"
-            except Exception as exc:  # pragma: no cover - diagnostic
-                await s.rollback()
-                return f"error:{type(exc).__name__}"
+        token = _CALLER.set("winner")
+        try:
+            async with factory() as s:
+                try:
+                    await svc.transition(
+                        s,
+                        principal=admin,
+                        order_id=order_id,
+                        dimension="order",
+                        target_status="fulfilling",
+                        expected_current_status="failed",
+                        metadata={"failure_reason": "stock_unavailable"},
+                        idempotency_key=key,
+                    )
+                    flushed.set()
+                    # Wait for the LOSER's empty lookup, never our own.
+                    await asyncio.wait_for(loser_replay_none.wait(), timeout=15)
+                    await s.commit()
+                    return "ok"
+                except Exception as exc:  # pragma: no cover - diagnostic
+                    await s.rollback()
+                    return f"error:{type(exc).__name__}"
+        finally:
+            _CALLER.reset(token)
 
     async def loser():
-        await asyncio.wait_for(flushed.wait(), timeout=10)
-        async with factory() as s:
-            try:
-                await svc.transition(
-                    s,
-                    principal=loser_principal,
-                    order_id=order_id,
-                    dimension="order",
-                    target_status=loser_target,
-                    # No expected_current_status: the point is to reach the
-                    # insert, not to fail on a stale snapshot.
-                    metadata=None,
-                    idempotency_key=key,
-                )
-                await s.commit()
-                return "replayed"
-            except PermissionDeniedError:
-                await s.rollback()
-                return "denied"
-            except svc.IdempotencyKeyReusedError:
-                await s.rollback()
-                return "reused"
-            except Exception as exc:  # pragma: no cover - diagnostic
-                await s.rollback()
-                return f"error:{type(exc).__name__}"
+        token = _CALLER.set("loser")
+        try:
+            await asyncio.wait_for(flushed.wait(), timeout=15)
+            async with factory() as s:
+                try:
+                    await svc.transition(
+                        s,
+                        principal=loser_principal,
+                        order_id=order_id,
+                        dimension="order",
+                        target_status=loser_target,
+                        metadata=None,
+                        idempotency_key=key,
+                    )
+                    await s.commit()
+                    return "replayed"
+                except PermissionDeniedError:
+                    await s.rollback()
+                    return "denied"
+                except svc.IdempotencyKeyReusedError:
+                    await s.rollback()
+                    return "reused"
+                except Exception as exc:  # pragma: no cover - diagnostic
+                    await s.rollback()
+                    return f"error:{type(exc).__name__}"
+        finally:
+            _CALLER.reset(token)
 
     try:
         winner_status, loser_status = await asyncio.gather(winner(), loser())
     finally:
         await engine.dispose()
 
-    return winner_status, loser_status, branch_hits, replay_results
+    assert winner_replay == [False], winner_replay
+    return winner_status, loser_status, loser_replay, loser_branch_hits
 
 
 async def _seed_failed_order() -> UUID:
@@ -1437,28 +1454,28 @@ async def _count_rows(order_id) -> tuple[int, int, int]:
 async def test_integrity_error_branch_denies_unauthorised_loser(monkeypatch):
     """A concurrent loser without recover_failed gets 403, never 409."""
     order_id = await _seed_failed_order()
-    operator = _principal(role="operator", user_id="op-r4a")
+    operator = _principal(role="operator", user_id="op-r5a")
 
     (
         winner_status,
         loser_status,
-        branch_hits,
-        replay_results,
+        loser_replay,
+        loser_branch_hits,
     ) = await _race_deterministic(
         order_id,
         loser_principal=operator,
-        loser_target=COMPOSER_FIXED_TARGET,
-        key="R4-K-UNAUTH",
+        loser_target=LOSER_TARGET,
+        key="R5-K-UNAUTH",
         monkeypatch=monkeypatch,
     )
 
     assert winner_status == "ok"
     assert loser_status == "denied"
-    # The loser's first replay query saw nothing, and the branch was entered
-    # exactly once: this is the deterministic proof the review asked for.
-    assert replay_results == [False, True], replay_results
-    assert branch_hits == ["order"], branch_hits
-    # The winner committed one audit row; the loser added nothing.
+    # Only the loser's own lookups: an empty first read, then the committed row
+    # seen from inside ``except IntegrityError``.
+    assert loser_replay == [False, True], loser_replay
+    # Exactly one refresh by the loser session: direct proof of the branch.
+    assert loser_branch_hits == [1], loser_branch_hits
     assert await _count_rows(order_id) == (1, 1, 1)
 
 
@@ -1469,23 +1486,23 @@ async def test_integrity_error_branch_denies_unauthorised_loser(monkeypatch):
 async def test_integrity_error_branch_keeps_409_for_authorised_loser(monkeypatch):
     """An authorised loser keeps the original conflict contract."""
     order_id = await _seed_failed_order()
-    admin = _principal(role="admin", user_id="admin-r4b")
+    admin = _principal(role="admin", user_id="admin-r5b")
 
     (
         winner_status,
         loser_status,
-        branch_hits,
-        replay_results,
+        loser_replay,
+        loser_branch_hits,
     ) = await _race_deterministic(
         order_id,
         loser_principal=admin,
-        loser_target=COMPOSER_FIXED_TARGET,
-        key="R4-K-AUTH",
+        loser_target=LOSER_TARGET,
+        key="R5-K-AUTH",
         monkeypatch=monkeypatch,
     )
 
     assert winner_status == "ok"
     assert loser_status == "reused"
-    assert replay_results == [False, True], replay_results
-    assert branch_hits == ["order"], branch_hits
+    assert loser_replay == [False, True], loser_replay
+    assert loser_branch_hits == [1], loser_branch_hits
     assert await _count_rows(order_id) == (1, 1, 1)
