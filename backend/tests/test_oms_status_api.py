@@ -494,6 +494,8 @@ def test_operator_cannot_replay_an_admin_manual_override(api_as, make_order, que
     assert first.status_code == 200, first.text
 
     before_history = len(_audit_rows(query, order_id))
+    before_logs = len(_log_rows(query, order_id))
+    before_events = len(_event_rows(query, order_id))
 
     operator = api_as("operator", user_id="op-2")
     replay = operator.post(
@@ -505,7 +507,10 @@ def test_operator_cannot_replay_an_admin_manual_override(api_as, make_order, que
     assert body["code"] == "PERMISSION_DENIED"
     assert "history_id" not in body
     assert "replayed" not in body
+
     assert len(_audit_rows(query, order_id)) == before_history
+    assert len(_log_rows(query, order_id)) == before_logs
+    assert len(_event_rows(query, order_id)) == before_events
 
 
 def test_admin_can_replay_its_own_recovery(api_as, make_order):
@@ -568,15 +573,99 @@ def test_operator_replay_of_an_ordinary_transition_still_replays(api_as, make_or
     assert second.json()["history_id"] == first.json()["history_id"]
 
 
-def test_viewer_cannot_replay_any_existing_operation(api_as, make_order):
-    """C: a read-only principal is refused even for a stored result."""
+def test_viewer_cannot_replay_any_existing_operation(api_as, make_order, query):
+    """C/D: a read-only principal is refused even for a stored result."""
     order_id = make_order()
     payload = {"dimension": "order", "target_status": "confirmed"}
     api_as("admin", user_id="admin-5").post(
         f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K6"}
     )
+
+    before_history = len(_audit_rows(query, order_id))
+    before_logs = len(_log_rows(query, order_id))
+    before_events = len(_event_rows(query, order_id))
+
     response = api_as("viewer", user_id="viewer-1").post(
         f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K6"}
     )
+
     assert response.status_code == 403
-    assert "history_id" not in response.json()
+    body = response.json()
+    assert body["code"] == "PERMISSION_DENIED"
+    assert "history_id" not in body
+    assert "replayed" not in body
+
+    assert len(_audit_rows(query, order_id)) == before_history
+    assert len(_log_rows(query, order_id)) == before_logs
+    assert len(_event_rows(query, order_id)) == before_events
+
+
+def test_unauthorised_replay_with_different_payload_is_403_not_409(
+    api_as, make_order, query
+):
+    """Permission is checked before the payload hash.
+
+    An operator without recover_failed must not be able to distinguish "key
+    already used" from "key free" by sending a different body: both answers must
+    be 403, otherwise the response leaks that the key exists.
+    """
+    order_id = make_order(status="failed")
+    payload = {
+        "dimension": "order",
+        "target_status": "fulfilling",
+        "metadata": {"failure_reason": "stock_unavailable"},
+    }
+    admin = api_as("admin", user_id="admin-6")
+    first = admin.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K7"}
+    )
+    assert first.status_code == 200, first.text
+
+    before_history = len(_audit_rows(query, order_id))
+
+    operator = api_as("operator", user_id="op-6")
+    # Same key, deliberately different body.
+    response = operator.post(
+        f"{BASE}/{order_id}/status",
+        json={
+            "dimension": "order",
+            "target_status": "fulfilling",
+            "metadata": {"failure_reason": "carrier_error"},
+        },
+        headers={"Idempotency-Key": "K7"},
+    )
+
+    assert response.status_code == 403
+    body = response.json()
+    assert body["code"] == "PERMISSION_DENIED"
+    assert "history_id" not in body
+    assert len(_audit_rows(query, order_id)) == before_history
+
+
+def test_authorised_replay_with_different_payload_is_still_409(
+    api_as, make_order
+):
+    """The ordering change must not weaken the existing conflict contract."""
+    order_id = make_order(status="failed")
+    payload = {
+        "dimension": "order",
+        "target_status": "fulfilling",
+        "metadata": {"failure_reason": "stock_unavailable"},
+    }
+    admin = api_as("admin", user_id="admin-7")
+    first = admin.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K8"}
+    )
+    assert first.status_code == 200, first.text
+
+    response = admin.post(
+        f"{BASE}/{order_id}/status",
+        json={
+            "dimension": "order",
+            "target_status": "fulfilling",
+            "metadata": {"failure_reason": "carrier_error"},
+        },
+        headers={"Idempotency-Key": "K8"},
+    )
+    assert response.status_code == 409
+    assert response.json()["code"] == "IDEMPOTENCY_KEY_REUSED"

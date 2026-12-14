@@ -520,16 +520,18 @@ async def transition(
             idempotency_key=idempotency_key,
         )
         if existing is not None:
+            # Permission comes first: an unauthorised caller must not be able to
+            # tell a used key from an unused one by sending a different payload
+            # and observing 409 versus 403. Only a caller that already holds the
+            # original transition's permissions may learn that the key exists.
+            _require_permissions_for_recorded_transition(principal, existing)
+
             stored = (existing.audit_metadata or {}).get("payload_hash")
             if stored and stored != fingerprint:
                 raise IdempotencyKeyReusedError(
                     f"idempotency key {idempotency_key!r} was already used for a "
                     "different request"
                 )
-            # Permission is re-checked against the persisted row before the
-            # stored result is returned, so an operator cannot replay an admin's
-            # recovery or manual override to read its history_id.
-            _require_permissions_for_recorded_transition(principal, existing)
             return TransitionResult(
                 order_id=existing.order_id,
                 dimension=existing.dimension,
