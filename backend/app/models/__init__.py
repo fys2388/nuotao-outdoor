@@ -102,6 +102,7 @@ from app.models.marketing_learning import (
     MarketingKnowledgeEntry,
 )
 from app.models.order import Order, OrderItem
+from app.models.order_status_history import OrderStatusHistory
 from app.models.outbox import OutboxConsumerInbox, OutboxEvent
 from app.models.product import Product, ProductCost
 from app.models.product_intelligence import (
@@ -242,6 +243,7 @@ __all__ = [
     "MarketingKnowledgeEntry",
     "Order",
     "OrderItem",
+    "OrderStatusHistory",
     "OutboxConsumerInbox",
     "OutboxEvent",
     "Product",
