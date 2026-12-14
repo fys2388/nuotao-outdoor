@@ -12,9 +12,10 @@ required to anchor the audit table's tenant-consistent foreign key.
                              different workspace.
 - ``order_status_history``   append-only audit of the three independent status
                              dimensions (order / payment / fulfillment).
-                             A trigger rejects UPDATE and DELETE so the audit
-                             trail cannot be rewritten by application code or a
-                             stray SQL session.
+                             Two triggers reject mutation: a row-level guard for
+                             UPDATE/DELETE and a statement-level guard for
+                             TRUNCATE (row triggers never fire for TRUNCATE, so
+                             one trigger alone would leave a bypass).
 
 No existing column, index, key or row is modified.
 
@@ -118,6 +119,11 @@ def upgrade() -> None:
 
     # 4) Enforce append-only at the database level. A trigger works regardless
     #    of which role the application connects as, unlike REVOKE.
+    #
+    #    Two triggers are required: row-level UPDATE/DELETE, and a
+    #    statement-level TRUNCATE guard. PostgreSQL does not fire row triggers
+    #    for TRUNCATE, so a row trigger alone leaves a bypass that would let
+    #    someone wipe the audit trail in one statement.
     op.execute(
         """
         CREATE OR REPLACE FUNCTION osh_reject_mutation() RETURNS trigger AS $$
@@ -136,6 +142,13 @@ def upgrade() -> None:
         FOR EACH ROW EXECUTE FUNCTION osh_reject_mutation();
         """
     )
+    op.execute(
+        """
+        CREATE TRIGGER trg_osh_no_truncate
+        BEFORE TRUNCATE ON order_status_history
+        FOR EACH STATEMENT EXECUTE FUNCTION osh_reject_mutation();
+        """
+    )
 
 
 def downgrade() -> None:
@@ -152,6 +165,7 @@ def downgrade() -> None:
             "not be removed by downgrade; write a forward-fix migration instead."
         )
 
+    op.execute("DROP TRIGGER IF EXISTS trg_osh_no_truncate ON order_status_history")
     op.execute("DROP TRIGGER IF EXISTS trg_osh_no_update_delete ON order_status_history")
     op.execute("DROP FUNCTION IF EXISTS osh_reject_mutation()")
 

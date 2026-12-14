@@ -27,7 +27,11 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import (
+    delete as sa_delete,
+    select,
+    text as sa_text,
+)
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -236,23 +240,146 @@ async def test_unknown_status_refuses_automatic_transition(db_session):
         )
 
 
-async def test_failed_is_recoverable(db_session):
+async def test_failed_recovery_requires_recoverable_reason_and_operator(db_session):
     order = await _make_order(db_session, status="failed")
 
-    result = await svc.transition(
+    # No failure reason at all.
+    with pytest.raises(svc.MissingFailureReasonError):
+        await svc.recover_failed(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order.id,
+            failure_reason="",
+            operator_verified=True,
+            actor_id="tester",
+        )
+
+    # A reason outside the recoverable set cannot reopen the order.
+    with pytest.raises(svc.UnrecoverableFailureError):
+        await svc.recover_failed(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order.id,
+            failure_reason="permanent_address_rejection",
+            operator_verified=True,
+            actor_id="tester",
+        )
+
+    # A recoverable reason without a verified operator is still refused.
+    with pytest.raises(svc.OperatorNotVerifiedError):
+        await svc.recover_failed(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order.id,
+            failure_reason="stock_unavailable",
+            operator_verified=False,
+            actor_id="tester",
+        )
+
+    # The same recoverable reason smuggled straight into transition() is refused
+    # because operator_verified is not trusted from a plain metadata dict.
+    with pytest.raises(svc.OperatorNotVerifiedError):
+        await svc.transition(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order.id,
+            dimension="order",
+            target_status="fulfilling",
+            actor_type="user",
+            actor_id="tester",
+            source="admin",
+            metadata={"failure_reason": "stock_unavailable"},
+        )
+
+    await db_session.rollback()
+
+
+async def test_failed_recovery_succeeds_with_all_conditions(db_session):
+    order = await _make_order(db_session, status="failed")
+
+    result = await svc.recover_failed(
         db_session,
         workspace_id=order.workspace_id,
         order_id=order.id,
-        dimension="order",
-        target_status="fulfilling",
-        actor_type="user",
+        failure_reason="stock_unavailable",
+        operator_verified=True,
         actor_id="tester",
-        source="admin",
-        reason="retry after stock arrived",
+        reason="supplier restocked",
     )
     await db_session.commit()
 
+    assert result.from_status == "failed"
     assert result.to_status == "fulfilling"
+
+    refreshed = await db_session.get(Order, order.id)
+    await db_session.refresh(refreshed)
+    assert refreshed.status == "fulfilling"
+
+    rows = (
+        await db_session.execute(
+            select(OrderStatusHistory).where(OrderStatusHistory.order_id == order.id)
+        )
+    ).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].audit_metadata["failure_reason"] == "stock_unavailable"
+    assert rows[0].audit_metadata["operator_verified"] is True
+
+    events = (
+        await db_session.execute(
+            select(OutboxEvent).where(OutboxEvent.aggregate_id == str(order.id))
+        )
+    ).scalars().all()
+    assert len(events) == 1
+
+
+async def test_failed_recovery_rejects_stale_expected_status(db_session):
+    order = await _make_order(db_session, status="fulfilling")
+
+    with pytest.raises(svc.StaleOrderStateError):
+        await svc.recover_failed(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order.id,
+            failure_reason="stock_unavailable",
+            operator_verified=True,
+            actor_id="tester",
+        )
+    await db_session.rollback()
+
+
+async def test_failed_recovery_rolls_back_on_late_failure(db_session, monkeypatch):
+    order = await _make_order(db_session, status="failed")
+    order_id = order.id
+
+    real_enqueue = svc.enqueue_event
+
+    async def boom(*args, **kwargs):
+        await real_enqueue(*args, **kwargs)
+        raise RuntimeError("injected failure during recovery")
+
+    monkeypatch.setattr(svc, "enqueue_event", boom)
+
+    with pytest.raises(RuntimeError):
+        await svc.recover_failed(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order_id,
+            failure_reason="stock_unavailable",
+            operator_verified=True,
+            actor_id="tester",
+        )
+
+    await db_session.rollback()
+
+    fresh = await db_session.get(Order, order_id)
+    if fresh is not None:
+        await db_session.refresh(fresh)
+        assert fresh.status == "failed"
+    assert (
+        await db_session.execute(
+            select(OrderStatusHistory).where(OrderStatusHistory.order_id == order_id)
+        )
+    ).scalars().all() == []
 
 
 # --------------------------------------------------------------------------- #
@@ -517,6 +644,172 @@ async def test_reused_key_with_different_body_is_rejected(db_session):
         )
 
 
+async def test_idempotency_fingerprint_covers_metadata(db_session):
+    """Same key + different tracking_number must not replay the first result."""
+    order = await _make_order(db_session, business_model="B2B", status="fulfilling")
+
+    await svc.transition(
+        db_session,
+        workspace_id=order.workspace_id,
+        order_id=order.id,
+        dimension="fulfillment",
+        target_status="fulfilled",
+        actor_type="user",
+        actor_id="tester",
+        source="admin",
+        idempotency_key="key-md",
+        metadata={"tracking_number": "1Z-A"},
+    )
+    await db_session.commit()
+
+    with pytest.raises(svc.IdempotencyKeyReusedError):
+        await svc.transition(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order.id,
+            dimension="fulfillment",
+            target_status="fulfilled",
+            actor_type="user",
+            actor_id="tester",
+            source="admin",
+            idempotency_key="key-md",
+            metadata={"tracking_number": "1Z-B"},
+        )
+
+
+async def test_transition_leaves_the_commit_to_the_caller(db_session):
+    """Rolling back the caller must discard every row written by transition."""
+    order = await _make_order(db_session)
+    order_id = order.id
+
+    await _confirm(db_session, order)
+    # Deliberately no commit.
+    await db_session.rollback()
+
+    fresh = await db_session.get(Order, order_id)
+    if fresh is not None:
+        await db_session.refresh(fresh)
+        assert fresh.status == "created"
+    assert (
+        await db_session.execute(
+            select(OrderStatusHistory).where(OrderStatusHistory.order_id == order_id)
+        )
+    ).scalars().all() == []
+    assert (
+        await db_session.execute(
+            select(OutboxEvent).where(OutboxEvent.aggregate_id == str(order_id))
+        )
+    ).scalars().all() == []
+
+
+# --------------------------------------------------------------------------- #
+# manual_override (D)
+# --------------------------------------------------------------------------- #
+
+
+async def test_manual_override_requires_user_actor_and_reason(db_session):
+    order = await _make_order(db_session, status="unknown")
+
+    # A non-human actor cannot claim a manual override.
+    with pytest.raises(svc.ManualOverrideForbiddenError):
+        await svc.transition(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+            actor_type="system",
+            actor_id="sync",
+            source="manual_override",
+            reason="pretend human",
+        )
+
+    # A human override without a recorded reason is refused.
+    with pytest.raises(svc.MissingFailureReasonError):
+        await svc.transition(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+            actor_type="user",
+            actor_id="tester",
+            source="manual_override",
+        )
+
+    await db_session.rollback()
+
+
+async def test_manual_override_resolves_unknown(db_session):
+    order = await _make_order(db_session, status="unknown")
+
+    result = await svc.transition(
+        db_session,
+        workspace_id=order.workspace_id,
+        order_id=order.id,
+        dimension="order",
+        target_status="confirmed",
+        actor_type="user",
+        actor_id="tester",
+        source="manual_override",
+        reason="verified with carrier, order is valid",
+    )
+    await db_session.commit()
+
+    assert result.from_status == "unknown"
+    assert result.to_status == "confirmed"
+
+    rows = (
+        await db_session.execute(
+            select(OrderStatusHistory).where(OrderStatusHistory.order_id == order.id)
+        )
+    ).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].source == "manual_override"
+    assert rows[0].reason
+
+
+async def test_manual_override_cannot_bypass_b2b_tracking(db_session):
+    """Resolving an unknown status must not smuggle past the B2B rule."""
+    order = await _make_order(
+        db_session, business_model="B2B", status="fulfilling"
+    )
+    order.fulfillment_status = "unknown"
+    await db_session.flush()
+
+    with pytest.raises(svc.TrackingRequiredForB2BError):
+        await svc.transition(
+            db_session,
+            workspace_id=order.workspace_id,
+            order_id=order.id,
+            dimension="fulfillment",
+            target_status="fulfilled",
+            actor_type="user",
+            actor_id="tester",
+            source="manual_override",
+            reason="force fulfilled without tracking",
+        )
+    await db_session.rollback()
+
+
+async def test_manual_override_still_enforces_workspace(db_session):
+    order = await _make_order(db_session, status="unknown")
+
+    with pytest.raises(svc.OrderNotFoundError):
+        await svc.transition(
+            db_session,
+            workspace_id=OTHER_WORKSPACE,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+            actor_type="user",
+            actor_id="tester",
+            source="manual_override",
+            reason="cross tenant attempt",
+        )
+    await db_session.rollback()
+
+
 # --------------------------------------------------------------------------- #
 # Workspace isolation
 # --------------------------------------------------------------------------- #
@@ -579,9 +872,15 @@ async def test_failure_after_outbox_rolls_back_everything(db_session, monkeypatc
 
 @pytest.mark.skipif(
     not _is_postgres(),
-    reason="append-only trigger is PostgreSQL-only",
+    reason="append-only triggers are PostgreSQL-only",
 )
-async def test_audit_rows_cannot_be_updated_or_deleted():
+async def test_audit_rows_reject_update_delete_and_truncate():
+    """Every mutation path must be refused and the original rows must survive.
+
+    A row-level BEFORE UPDATE OR DELETE trigger does not fire for TRUNCATE, so
+    this asserts the statement-level guard too — otherwise the audit trail could
+    be wiped in one statement.
+    """
     url = os.environ["TEST_DATABASE_URL"]
     engine = create_async_engine(url)
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -592,6 +891,7 @@ async def test_audit_rows_cannot_be_updated_or_deleted():
             await session.commit()
             order_id = order.id
 
+        # UPDATE
         async with factory() as session:
             row = (
                 await session.execute(
@@ -603,6 +903,36 @@ async def test_audit_rows_cannot_be_updated_or_deleted():
             row.to_status = "tampered"
             with pytest.raises(DBAPIError):
                 await session.commit()
+
+        # DELETE
+        async with factory() as session:
+            with pytest.raises(DBAPIError):
+                await session.execute(
+                    sa_delete(OrderStatusHistory).where(
+                        OrderStatusHistory.order_id == order_id
+                    )
+                )
+                await session.commit()
+
+        # TRUNCATE (statement-level guard)
+        async with factory() as session:
+            with pytest.raises(DBAPIError):
+                await session.execute(
+                    sa_text("TRUNCATE order_status_history")
+                )
+                await session.commit()
+
+        # Original audit data still present and unmodified.
+        async with factory() as session:
+            rows = (
+                await session.execute(
+                    select(OrderStatusHistory).where(
+                        OrderStatusHistory.order_id == order_id
+                    )
+                )
+            ).scalars().all()
+            assert len(rows) == 1
+            assert rows[0].to_status == "confirmed"
     finally:
         await engine.dispose()
 

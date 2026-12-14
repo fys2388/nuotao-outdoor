@@ -76,8 +76,9 @@ ORDER_TRANSITIONS: Final[dict[str, frozenset[str]]] = {
     "fulfilling": frozenset({"shipped", "failed"}),
     "shipped": frozenset({"delivered"}),
     "delivered": frozenset(),
-    # Recoverable: a failed fulfilment can be retried, but only through
-    # ``recover_failed`` which re-checks the fulfilment preconditions.
+    # ``fulfilling`` is reachable only through the controlled recovery path:
+    # ``_assert_business_rules`` demands a recoverable failure reason and a
+    # verified operator before this edge is allowed.
     "failed": frozenset({"fulfilling", "cancelled"}),
     "cancelled": frozenset(),
     # ``refunded`` is a payment state and must never appear here.
@@ -113,6 +114,25 @@ _CANONICAL: Final[dict[str, tuple[str, ...]]] = {
     "payment": CANONICAL_PAYMENT_STATUSES,
     "fulfillment": CANONICAL_FULFILLMENT_STATUSES,
 }
+
+# Failure causes that a human may legitimately retry. Anything outside this set
+# is treated as unrecoverable and must be closed as ``cancelled`` instead, so a
+# typo in a free-form reason cannot reopen an order that failed for a permanent
+# cause.
+RECOVERABLE_FAILURE_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "stock_unavailable",  # supplier restocked
+        "address_invalid",  # customer corrected the address
+        "carrier_error",  # carrier retry
+        "payment_hold_released",  # hold lifted
+        "manual_retry_approved",  # operator accepted the risk explicitly
+    }
+)
+
+# ``manual_override`` is the only path out of ``unknown``. Only a human may use
+# it, and the reason is mandatory.
+MANUAL_OVERRIDE_SOURCE: Final = "manual_override"
+MANUAL_OVERRIDE_ACTOR_TYPE: Final = "user"
 
 
 class OrderStatusError(Exception):
@@ -165,6 +185,29 @@ class OrderNotFoundError(OrderStatusError):
     code = "ORDER_NOT_FOUND"
 
 
+class UnrecoverableFailureError(OrderStatusError):
+    code = "UNRECOVERABLE_FAILURE"
+
+    def __init__(self, *, reason: str | None, recoverable: list[str]) -> None:
+        super().__init__(
+            f"failure reason {reason!r} is not recoverable; "
+            f"recoverable causes are {sorted(recoverable)}"
+        )
+        self.reason = reason
+
+
+class MissingFailureReasonError(OrderStatusError):
+    code = "MISSING_FAILURE_REASON"
+
+
+class OperatorNotVerifiedError(OrderStatusError):
+    code = "OPERATOR_NOT_VERIFIED"
+
+
+class ManualOverrideForbiddenError(OrderStatusError):
+    code = "MANUAL_OVERRIDE_FORBIDDEN"
+
+
 @dataclass(frozen=True, slots=True)
 class TransitionResult:
     """Outcome of one accepted transition."""
@@ -179,15 +222,36 @@ class TransitionResult:
 
 
 def _payload_fingerprint(
-    *, dimension: str, target_status: str, reason: str | None, expected: str | None
+    *,
+    dimension: str,
+    target_status: str,
+    reason: str | None,
+    expected: str | None,
+    metadata: dict[str, Any] | None,
+    actor_type: str,
+    source: str,
 ) -> str:
-    """Stable hash of the request fields that must not vary under one key."""
+    """Stable hash of every field that can change what the request does.
+
+    ``metadata`` is included because it can carry ``tracking_number``, which
+    decides whether a B2B fulfilment is accepted; omitting it would let the same
+    key replay with a different business outcome. Only the keys that affect
+    execution are hashed, sorted so dict ordering cannot change the digest.
+    """
+    relevant_metadata = {
+        key: (metadata or {}).get(key)
+        for key in ("tracking_number", "failure_reason", "expected_fulfillment")
+        if (metadata or {}).get(key) is not None
+    }
     blob = json.dumps(
         {
             "dimension": dimension,
             "target_status": target_status,
             "reason": reason or "",
             "expected_current_status": expected or "",
+            "actor_type": actor_type,
+            "source": source,
+            "metadata": relevant_metadata,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -210,13 +274,41 @@ def _validate_enums(
         )
 
 
-def _assert_transition(dimension: str, from_status: str | None, to_status: str) -> None:
-    # ``unknown`` never moves on its own: a human must decide, which is why the
-    # only supported path is ``source='manual_override'`` handled by the caller.
+def _assert_transition(
+    dimension: str,
+    from_status: str | None,
+    to_status: str,
+    *,
+    source: str = "admin",
+    actor_type: str = "user",
+    reason: str | None = None,
+) -> None:
+    """Reject illegal moves for one dimension.
+
+    ``unknown`` never moves on its own. The single exception is a genuine manual
+    override: a human actor, the ``manual_override`` source and a recorded
+    reason. That path still goes through the workspace-scoped row lock, the
+    audit trail and every business rule below, so it cannot be used to smuggle
+    an order past payment, fulfilment or B2B tracking constraints.
+    """
     if from_status == "unknown":
+        is_manual = source == MANUAL_OVERRIDE_SOURCE
+        if is_manual:
+            if actor_type != MANUAL_OVERRIDE_ACTOR_TYPE:
+                raise ManualOverrideForbiddenError(
+                    "manual_override is reserved for a human actor; "
+                    f"{actor_type!r} cannot resolve an unknown status"
+                )
+            if not (reason or "").strip():
+                raise MissingFailureReasonError(
+                    "manual_override requires a recorded reason"
+                )
+            # A human may point an unknown order at any canonical state; the
+            # business rules below still apply.
+            return
         raise ManualInterventionRequiredError(
-            f"{dimension} status is 'unknown'; resolve it manually before "
-            "any further transition"
+            f"{dimension} status is 'unknown'; resolve it manually "
+            f"(source={MANUAL_OVERRIDE_SOURCE}) before any further transition"
         )
     allowed = _TRANSITIONS[dimension].get(from_status or "", frozenset())
     if to_status not in allowed:
@@ -249,14 +341,19 @@ def _tracking_number(order: Order, metadata: dict[str, Any] | None) -> str | Non
 def _assert_business_rules(
     order: Order,
     dimension: str,
+    from_status: str | None,
     to_status: str,
     metadata: dict[str, Any] | None,
 ) -> None:
-    """Business-model specific preconditions.
+    """Business-model and recovery preconditions.
 
-    B2B must not reach ``fulfilled`` without a real tracking number; the
-    transition is rejected with a clear error rather than silently degraded to
-    ``unknown``.
+    * B2B must not reach ``fulfilled`` without a real tracking number; the
+      transition is rejected with a clear error rather than silently degraded to
+      ``unknown``.
+    * ``failed -> fulfilling`` is a *controlled recovery*, not an ordinary
+      transition: it requires a recorded failure reason from the recoverable set
+      and an operator whose permission was verified by the caller's auth
+      context. Without both, a failed order can only be abandoned.
     """
     if (
         dimension == "fulfillment"
@@ -268,6 +365,26 @@ def _assert_business_rules(
             "B2B fulfilment requires a tracking number before it can be "
             "marked fulfilled"
         )
+
+    if dimension == "order" and from_status == "failed" and to_status == "fulfilling":
+        md = metadata or {}
+        failure_reason = (md.get("failure_reason") or "").strip()
+        if not failure_reason:
+            raise MissingFailureReasonError(
+                "recovering a failed order requires failure_reason"
+            )
+        if failure_reason not in RECOVERABLE_FAILURE_REASONS:
+            raise UnrecoverableFailureError(
+                reason=failure_reason, recoverable=sorted(RECOVERABLE_FAILURE_REASONS)
+            )
+        # The caller's authorization layer must have established that this
+        # actor may reopen orders. ``actor_type='user'`` alone is a client claim
+        # and is deliberately not accepted as proof.
+        if md.get("operator_verified") is not True:
+            raise OperatorNotVerifiedError(
+                "recovering a failed order requires operator_verified=True from "
+                "a trusted authorization context"
+            )
 
 
 async def _load_order_for_update(
@@ -330,6 +447,13 @@ async def transition(
 ) -> TransitionResult:
     """Apply one status transition inside the caller's transaction.
 
+    Transaction ownership: this coroutine never commits and never rolls back on
+    the success path. It flushes so that constraints (the idempotency unique
+    index, the audit foreign key) are evaluated now, but the commit boundary
+    belongs to the caller. On any exception the caller must roll back, which
+    also discards the order update, the audit row, the operation log row and the
+    outbox event written here.
+
     The caller is responsible for committing; on any exception the whole
     transaction (order update, audit row, operation log, outbox event) is rolled
     back together.
@@ -346,6 +470,9 @@ async def transition(
         target_status=target_status,
         reason=reason,
         expected=expected_current_status,
+        metadata=metadata,
+        actor_type=actor_type,
+        source=source,
     )
 
     # Replay an already-accepted request before taking the row lock: a retry of
@@ -387,10 +514,15 @@ async def transition(
             current_status=from_status, expected_status=expected_current_status
         )
 
-    _assert_transition(dimension, from_status, target_status)
-    _assert_business_rules(order, dimension, target_status, metadata)
-
-    setattr(order, field, target_status)
+    _assert_transition(
+        dimension,
+        from_status,
+        target_status,
+        source=source,
+        actor_type=actor_type,
+        reason=reason,
+    )
+    _assert_business_rules(order, dimension, from_status, target_status, metadata)
 
     audit_metadata: dict[str, Any] = dict(metadata or {})
     audit_metadata["payload_hash"] = fingerprint
@@ -412,59 +544,68 @@ async def transition(
         reason=reason,
         trace_id=trace_id,
     )
-    session.add(history)
 
-    # Operation log is constructed directly instead of going through
-    # ``operation_log_service.add_log``, which commits on its own and would break
-    # the single-transaction guarantee.
-    session.add(
-        OperationLog(
-            operation_type="update",
-            module="orders",
-            target_id=str(order_id),
-            operator=actor_id,
-            description=(
-                f"order {dimension} status {from_status} -> {target_status}"
-                + (f": {reason}" if reason else "")
-            ),
-            before_data={field: from_status},
-            after_data={field: target_status},
-            status="success",
-        )
-    )
-
-    await enqueue_event(
-        session,
-        workspace_id=workspace_id,
-        event_type=EVENT_ORDER_STATUS_CHANGED,
-        aggregate_type="order",
-        aggregate_id=str(order_id),
-        payload={
-            "order_id": str(order_id),
-            "workspace_id": str(workspace_id),
-            "dimension": dimension,
-            "from_status": from_status,
-            "to_status": target_status,
-            "business_model": order.business_model,
-            "actor_type": actor_type,
-            "actor_id": actor_id,
-            "source": source,
-            "batch_id": batch_id,
-            "request_id": request_id,
-            "trace_id": trace_id,
-        },
-        trace_id=trace_id,
-        correlation_id=request_id,
-        commit=False,
-    )
-
+    # All writes happen inside a SAVEPOINT so that an idempotency collision can
+    # be unwound without destroying the caller's transaction. A plain
+    # ``session.rollback()`` here would discard whatever the caller had already
+    # done, which is unacceptable once batch operations reuse one session.
     try:
-        await session.flush()
+        async with session.begin_nested():
+            setattr(order, field, target_status)
+            session.add(history)
+
+            # Operation log is constructed directly instead of going through
+            # ``operation_log_service.add_log``, which commits on its own and
+            # would break the single-transaction guarantee.
+            session.add(
+                OperationLog(
+                    operation_type="update",
+                    module="orders",
+                    target_id=str(order_id),
+                    operator=actor_id,
+                    description=(
+                        f"order {dimension} status {from_status} -> {target_status}"
+                        + (f": {reason}" if reason else "")
+                    ),
+                    before_data={field: from_status},
+                    after_data={field: target_status},
+                    status="success",
+                )
+            )
+
+            await enqueue_event(
+                session,
+                workspace_id=workspace_id,
+                event_type=EVENT_ORDER_STATUS_CHANGED,
+                aggregate_type="order",
+                aggregate_id=str(order_id),
+                payload={
+                    "order_id": str(order_id),
+                    "workspace_id": str(workspace_id),
+                    "dimension": dimension,
+                    "from_status": from_status,
+                    "to_status": target_status,
+                    "business_model": order.business_model,
+                    "actor_type": actor_type,
+                    "actor_id": actor_id,
+                    "source": source,
+                    "batch_id": batch_id,
+                    "request_id": request_id,
+                    "trace_id": trace_id,
+                },
+                trace_id=trace_id,
+                correlation_id=request_id,
+                commit=False,
+            )
     except IntegrityError as exc:
-        # Two concurrent requests with the same idempotency key: the unique
-        # index let exactly one through. Report the winner's result.
+        # The savepoint is already rolled back; the caller's transaction is
+        # still open. Drop the pending attribute change so the caller cannot
+        # accidentally commit a status the database rejected.
+        await session.refresh(order)
         if idempotency_key and "uq_osh_idempotency" in str(exc.orig):
-            await session.rollback()
+            # Two concurrent requests with the same key: the unique index let
+            # exactly one through. Only replay when the winner ran the *same*
+            # request; a different body under the same key is a client error.
             existing = await _find_replayed(
                 session,
                 workspace_id=workspace_id,
@@ -473,6 +614,12 @@ async def transition(
                 idempotency_key=idempotency_key,
             )
             if existing is not None:
+                stored = (existing.audit_metadata or {}).get("payload_hash")
+                if stored and stored != fingerprint:
+                    raise IdempotencyKeyReusedError(
+                        f"idempotency key {idempotency_key!r} was already used "
+                        "for a different request"
+                    ) from exc
                 return TransitionResult(
                     order_id=existing.order_id,
                     dimension=existing.dimension,
@@ -503,6 +650,64 @@ async def transition(
         to_status=target_status,
         history_id=history.id,
         trace_id=trace_id,
+    )
+
+
+async def recover_failed(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    order_id: UUID,
+    failure_reason: str,
+    operator_verified: bool,
+    actor_id: str,
+    request_id: str | None = None,
+    trace_id: str | None = None,
+    idempotency_key: str | None = None,
+    reason: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> TransitionResult:
+    """Move a failed order back to ``fulfilling`` under explicit constraints.
+
+    This is the only sanctioned way to reopen a failed order. It requires a
+    machine-readable ``failure_reason`` from :data:`RECOVERABLE_FAILURE_REASONS`
+    and an ``operator_verified`` flag that the caller's authorization layer has
+    established. The underlying ``transition`` call still takes the
+    workspace-scoped row lock, re-runs the business rules, and writes the audit
+    row, operation log and outbox event in the same transaction.
+    """
+    if not (failure_reason or "").strip():
+        raise MissingFailureReasonError(
+            "recovering a failed order requires a failure reason"
+        )
+    if failure_reason not in RECOVERABLE_FAILURE_REASONS:
+        raise UnrecoverableFailureError(
+            reason=failure_reason, recoverable=sorted(RECOVERABLE_FAILURE_REASONS)
+        )
+    if not operator_verified:
+        raise OperatorNotVerifiedError(
+            "recovering a failed order requires a verified operator"
+        )
+
+    merged = dict(metadata or {})
+    merged["failure_reason"] = failure_reason
+    merged["operator_verified"] = True
+
+    return await transition(
+        session,
+        workspace_id=workspace_id,
+        order_id=order_id,
+        dimension="order",
+        target_status="fulfilling",
+        actor_type="user",
+        actor_id=actor_id,
+        source="admin",
+        expected_current_status="failed",
+        reason=reason or f"recovered from {failure_reason}",
+        idempotency_key=idempotency_key,
+        request_id=request_id,
+        trace_id=trace_id,
+        metadata=merged,
     )
 
 
