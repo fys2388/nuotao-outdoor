@@ -37,6 +37,14 @@ from typing import TYPE_CHECKING, Any, Final
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.core.principal import (
+    PERM_OMS_MANUAL_OVERRIDE,
+    PERM_OMS_RECOVER_FAILED,
+    PERM_OMS_STATUS_READ,
+    PERM_OMS_STATUS_UPDATE,
+    SOURCE_MANUAL_OVERRIDE,
+    Principal,
+)
 from app.models.operation_log import OperationLog
 from app.models.order import Order
 from app.models.order_status_history import (
@@ -129,12 +137,6 @@ RECOVERABLE_FAILURE_REASONS: Final[frozenset[str]] = frozenset(
     }
 )
 
-# ``manual_override`` is the only path out of ``unknown``. Only a human may use
-# it, and the reason is mandatory.
-MANUAL_OVERRIDE_SOURCE: Final = "manual_override"
-MANUAL_OVERRIDE_ACTOR_TYPE: Final = "user"
-
-
 class OrderStatusError(Exception):
     """Base class for order status transition failures."""
 
@@ -198,10 +200,6 @@ class UnrecoverableFailureError(OrderStatusError):
 
 class MissingFailureReasonError(OrderStatusError):
     code = "MISSING_FAILURE_REASON"
-
-
-class OperatorNotVerifiedError(OrderStatusError):
-    code = "OPERATOR_NOT_VERIFIED"
 
 
 class ManualOverrideForbiddenError(OrderStatusError):
@@ -280,35 +278,24 @@ def _assert_transition(
     to_status: str,
     *,
     source: str = "admin",
-    actor_type: str = "user",
-    reason: str | None = None,
 ) -> None:
     """Reject illegal moves for one dimension.
 
-    ``unknown`` never moves on its own. The single exception is a genuine manual
-    override: a human actor, the ``manual_override`` source and a recorded
-    reason. That path still goes through the workspace-scoped row lock, the
-    audit trail and every business rule below, so it cannot be used to smuggle
-    an order past payment, fulfilment or B2B tracking constraints.
+    ``unknown`` never moves on its own. The single exception is a manual
+    override, which ``transition`` has already gated on a dedicated permission,
+    a human actor and a recorded reason before setting ``source``. That path
+    still goes through the row lock, the audit trail and every business rule, so
+    it cannot be used to smuggle an order past payment, fulfilment or B2B
+    tracking constraints.
     """
     if from_status == "unknown":
-        is_manual = source == MANUAL_OVERRIDE_SOURCE
-        if is_manual:
-            if actor_type != MANUAL_OVERRIDE_ACTOR_TYPE:
-                raise ManualOverrideForbiddenError(
-                    "manual_override is reserved for a human actor; "
-                    f"{actor_type!r} cannot resolve an unknown status"
-                )
-            if not (reason or "").strip():
-                raise MissingFailureReasonError(
-                    "manual_override requires a recorded reason"
-                )
+        if source == SOURCE_MANUAL_OVERRIDE:
             # A human may point an unknown order at any canonical state; the
             # business rules below still apply.
             return
         raise ManualInterventionRequiredError(
             f"{dimension} status is 'unknown'; resolve it manually "
-            f"(source={MANUAL_OVERRIDE_SOURCE}) before any further transition"
+            f"(source={SOURCE_MANUAL_OVERRIDE}) before any further transition"
         )
     allowed = _TRANSITIONS[dimension].get(from_status or "", frozenset())
     if to_status not in allowed:
@@ -367,8 +354,7 @@ def _assert_business_rules(
         )
 
     if dimension == "order" and from_status == "failed" and to_status == "fulfilling":
-        md = metadata or {}
-        failure_reason = (md.get("failure_reason") or "").strip()
+        failure_reason = ((metadata or {}).get("failure_reason") or "").strip()
         if not failure_reason:
             raise MissingFailureReasonError(
                 "recovering a failed order requires failure_reason"
@@ -376,14 +362,6 @@ def _assert_business_rules(
         if failure_reason not in RECOVERABLE_FAILURE_REASONS:
             raise UnrecoverableFailureError(
                 reason=failure_reason, recoverable=sorted(RECOVERABLE_FAILURE_REASONS)
-            )
-        # The caller's authorization layer must have established that this
-        # actor may reopen orders. ``actor_type='user'`` alone is a client claim
-        # and is deliberately not accepted as proof.
-        if md.get("operator_verified") is not True:
-            raise OperatorNotVerifiedError(
-                "recovering a failed order requires operator_verified=True from "
-                "a trusted authorization context"
             )
 
 
@@ -430,13 +408,10 @@ async def _find_replayed(
 async def transition(
     session: AsyncSession,
     *,
-    workspace_id: UUID,
+    principal: Principal,
     order_id: UUID,
     dimension: str,
     target_status: str,
-    actor_type: str,
-    actor_id: str,
-    source: str,
     expected_current_status: str | None = None,
     reason: str | None = None,
     idempotency_key: str | None = None,
@@ -444,8 +419,17 @@ async def transition(
     trace_id: str | None = None,
     metadata: dict[str, Any] | None = None,
     batch_id: str | None = None,
+    required_permission: str = PERM_OMS_STATUS_UPDATE,
 ) -> TransitionResult:
     """Apply one status transition inside the caller's transaction.
+
+    Identity, workspace and audit fields all come from ``principal``, which the
+    authentication layer built from the verified session. Nothing about *who*
+    called this is accepted from the request, so ``actor_type``, ``actor_id``
+    and ``source`` cannot be spoofed by a payload.
+
+    Permission is checked *before* an idempotency replay: a replayed key must not
+    let a caller who has since lost access read a historical result.
 
     Transaction ownership: this coroutine never commits and never rolls back on
     the success path. It flushes so that constraints (the idempotency unique
@@ -453,11 +437,14 @@ async def transition(
     belongs to the caller. On any exception the caller must roll back, which
     also discards the order update, the audit row, the operation log row and the
     outbox event written here.
-
-    The caller is responsible for committing; on any exception the whole
-    transaction (order update, audit row, operation log, outbox event) is rolled
-    back together.
     """
+    workspace_id = principal.workspace_id
+    actor_type = principal.actor_type.value
+    actor_id = principal.actor_id
+    source = principal.audit_source
+
+    principal.require(required_permission)
+
     _validate_enums(
         dimension=dimension,
         actor_type=actor_type,
@@ -514,13 +501,39 @@ async def transition(
             current_status=from_status, expected_status=expected_current_status
         )
 
+    # Resolving an ``unknown`` status is a manual override. Callers without the
+    # dedicated permission are told the state needs human attention; a holder
+    # that is not human, or that supplies no reason, is refused explicitly. The
+    # audit source is set here, from the server-side decision, never from the
+    # request.
+    if from_status == "unknown":
+        if not principal.has(PERM_OMS_MANUAL_OVERRIDE):
+            raise ManualInterventionRequiredError(
+                f"{dimension} status is 'unknown'; a human holding "
+                f"{PERM_OMS_MANUAL_OVERRIDE} must resolve it"
+            )
+        if not principal.is_human():
+            raise ManualOverrideForbiddenError(
+                "manual_override is reserved for a human actor; "
+                f"{actor_type!r} cannot resolve an unknown status"
+            )
+        if not (reason or "").strip():
+            raise MissingFailureReasonError(
+                "manual_override requires a recorded reason"
+            )
+        source = SOURCE_MANUAL_OVERRIDE
+
+    # Reopening a failed order is a recovery, not an ordinary transition: it
+    # needs its own permission so that "can update status" never implies
+    # "can reopen a failed order".
+    if dimension == "order" and from_status == "failed" and target_status == "fulfilling":
+        principal.require(PERM_OMS_RECOVER_FAILED)
+
     _assert_transition(
         dimension,
         from_status,
         target_status,
         source=source,
-        actor_type=actor_type,
-        reason=reason,
     )
     _assert_business_rules(order, dimension, from_status, target_status, metadata)
 
@@ -656,11 +669,9 @@ async def transition(
 async def recover_failed(
     session: AsyncSession,
     *,
-    workspace_id: UUID,
+    principal: Principal,
     order_id: UUID,
     failure_reason: str,
-    operator_verified: bool,
-    actor_id: str,
     request_id: str | None = None,
     trace_id: str | None = None,
     idempotency_key: str | None = None,
@@ -669,13 +680,18 @@ async def recover_failed(
 ) -> TransitionResult:
     """Move a failed order back to ``fulfilling`` under explicit constraints.
 
-    This is the only sanctioned way to reopen a failed order. It requires a
-    machine-readable ``failure_reason`` from :data:`RECOVERABLE_FAILURE_REASONS`
-    and an ``operator_verified`` flag that the caller's authorization layer has
-    established. The underlying ``transition`` call still takes the
+    This is the only sanctioned way to reopen a failed order. Authority comes
+    from ``principal``: the caller must hold :data:`PERM_OMS_RECOVER_FAILED`,
+    which the role table grants to ``admin`` only. There is no boolean the caller
+    can set to claim the permission.
+
+    A machine-readable ``failure_reason`` from :data:`RECOVERABLE_FAILURE_REASONS`
+    is required. The underlying ``transition`` call still takes the
     workspace-scoped row lock, re-runs the business rules, and writes the audit
     row, operation log and outbox event in the same transaction.
     """
+    principal.require(PERM_OMS_RECOVER_FAILED)
+
     if not (failure_reason or "").strip():
         raise MissingFailureReasonError(
             "recovering a failed order requires a failure reason"
@@ -684,30 +700,23 @@ async def recover_failed(
         raise UnrecoverableFailureError(
             reason=failure_reason, recoverable=sorted(RECOVERABLE_FAILURE_REASONS)
         )
-    if not operator_verified:
-        raise OperatorNotVerifiedError(
-            "recovering a failed order requires a verified operator"
-        )
 
     merged = dict(metadata or {})
     merged["failure_reason"] = failure_reason
-    merged["operator_verified"] = True
 
     return await transition(
         session,
-        workspace_id=workspace_id,
+        principal=principal,
         order_id=order_id,
         dimension="order",
         target_status="fulfilling",
-        actor_type="user",
-        actor_id=actor_id,
-        source="admin",
         expected_current_status="failed",
         reason=reason or f"recovered from {failure_reason}",
         idempotency_key=idempotency_key,
         request_id=request_id,
         trace_id=trace_id,
         metadata=merged,
+        required_permission=PERM_OMS_RECOVER_FAILED,
     )
 
 
@@ -727,16 +736,17 @@ def allowed_transitions(dimension: str, current_status: str | None) -> list[str]
 async def list_status_history(
     session: AsyncSession,
     *,
-    workspace_id: UUID,
+    principal: Principal,
     order_id: UUID,
     dimension: str | None = None,
     limit: int = 50,
 ) -> list[OrderStatusHistory]:
-    """Newest-first audit rows for one order, tenant-scoped."""
+    """Newest-first audit rows for one order, tenant-scoped and permissioned."""
+    principal.require(PERM_OMS_STATUS_READ)
     stmt = (
         select(OrderStatusHistory)
         .where(
-            OrderStatusHistory.workspace_id == workspace_id,
+            OrderStatusHistory.workspace_id == principal.workspace_id,
             OrderStatusHistory.order_id == order_id,
         )
         .order_by(OrderStatusHistory.created_at.desc())

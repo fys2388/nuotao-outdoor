@@ -36,6 +36,15 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.database import Base
+from app.core.principal import (
+    PERM_OMS_MANUAL_OVERRIDE,
+    PERM_OMS_RECOVER_FAILED,
+    ActorType,
+    PermissionDeniedError,
+    Principal,
+    principal_from_system,
+    principal_from_user,
+)
 from app.core.workspace import DEFAULT_WORKSPACE_ID
 from app.models.operation_log import OperationLog
 from app.models.order import Order
@@ -45,6 +54,28 @@ from app.services import order_status_service as svc
 
 WORKSPACE = DEFAULT_WORKSPACE_ID
 OTHER_WORKSPACE = UUID("00000000-0000-0000-0000-0000000000ff")
+
+def _principal(
+    *,
+    workspace_id: UUID = WORKSPACE,
+    role: str = "admin",
+    user_id: str = "tester",
+    channel: str = "admin",
+) -> Principal:
+    """A verified principal for tests. ``role`` drives the permission set."""
+    return principal_from_user(
+        user_id=user_id,
+        role=role,
+        workspace_id=workspace_id,
+        channel=channel,
+    )
+
+
+ADMIN = _principal(role="admin")
+OPERATIONS = _principal(role="operations", user_id="operator-1")
+VIEWER = _principal(role="viewer", user_id="viewer-1")
+SYSTEM = principal_from_system(name="sync-worker", workspace_id=WORKSPACE)
+
 
 
 def _is_postgres() -> bool:
@@ -84,13 +115,10 @@ async def _make_order(
 async def _confirm(session, order: Order, **kwargs) -> svc.TransitionResult:
     return await svc.transition(
         session,
-        workspace_id=order.workspace_id,
+        principal=ADMIN,
         order_id=order.id,
         dimension="order",
         target_status="confirmed",
-        actor_type="user",
-        actor_id="tester",
-        source="admin",
         expected_current_status="created",
         **kwargs,
     )
@@ -157,13 +185,10 @@ async def test_illegal_transition_is_rejected_and_writes_nothing(db_session):
     with pytest.raises(svc.InvalidTransitionError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             dimension="order",
             target_status="shipped",
-            actor_type="user",
-            actor_id="tester",
-            source="admin",
         )
 
     await db_session.rollback()
@@ -183,13 +208,10 @@ async def test_dimensions_are_independent(db_session):
     # A payment change must not touch the order lifecycle or fulfilment.
     await svc.transition(
         db_session,
-        workspace_id=order.workspace_id,
+        principal=ADMIN,
         order_id=order.id,
         dimension="payment",
         target_status="paid",
-        actor_type="integration",
-        actor_id="stripe",
-        source="webhook",
         expected_current_status="unpaid",
     )
     await db_session.commit()
@@ -214,13 +236,10 @@ async def test_refunded_is_not_a_reachable_order_status(db_session):
     with pytest.raises(svc.InvalidTransitionError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             dimension="order",
             target_status="refunded",
-            actor_type="user",
-            actor_id="tester",
-            source="admin",
         )
 
 
@@ -230,13 +249,10 @@ async def test_unknown_status_refuses_automatic_transition(db_session):
     with pytest.raises(svc.ManualInterventionRequiredError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=SYSTEM,
             order_id=order.id,
             dimension="order",
             target_status="confirmed",
-            actor_type="system",
-            actor_id="sync",
-            source="webhook",
         )
 
 
@@ -247,47 +263,39 @@ async def test_failed_recovery_requires_recoverable_reason_and_operator(db_sessi
     with pytest.raises(svc.MissingFailureReasonError):
         await svc.recover_failed(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             failure_reason="",
-            operator_verified=True,
-            actor_id="tester",
         )
 
     # A reason outside the recoverable set cannot reopen the order.
     with pytest.raises(svc.UnrecoverableFailureError):
         await svc.recover_failed(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             failure_reason="permanent_address_rejection",
-            operator_verified=True,
-            actor_id="tester",
         )
 
-    # A recoverable reason without a verified operator is still refused.
-    with pytest.raises(svc.OperatorNotVerifiedError):
+    # A recoverable reason without the recovery permission is refused: an
+    # operations role may update status but may not reopen a failed order.
+    with pytest.raises(PermissionDeniedError):
         await svc.recover_failed(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=OPERATIONS,
             order_id=order.id,
             failure_reason="stock_unavailable",
-            operator_verified=False,
-            actor_id="tester",
         )
 
-    # The same recoverable reason smuggled straight into transition() is refused
-    # because operator_verified is not trusted from a plain metadata dict.
-    with pytest.raises(svc.OperatorNotVerifiedError):
+    # The same reason smuggled straight into transition() is refused for the
+    # same reason: the edge needs PERM_OMS_RECOVER_FAILED, not just update.
+    with pytest.raises(PermissionDeniedError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=OPERATIONS,
             order_id=order.id,
             dimension="order",
             target_status="fulfilling",
-            actor_type="user",
-            actor_id="tester",
-            source="admin",
             metadata={"failure_reason": "stock_unavailable"},
         )
 
@@ -299,11 +307,9 @@ async def test_failed_recovery_succeeds_with_all_conditions(db_session):
 
     result = await svc.recover_failed(
         db_session,
-        workspace_id=order.workspace_id,
+        principal=ADMIN,
         order_id=order.id,
         failure_reason="stock_unavailable",
-        operator_verified=True,
-        actor_id="tester",
         reason="supplier restocked",
     )
     await db_session.commit()
@@ -322,7 +328,8 @@ async def test_failed_recovery_succeeds_with_all_conditions(db_session):
     ).scalars().all()
     assert len(rows) == 1
     assert rows[0].audit_metadata["failure_reason"] == "stock_unavailable"
-    assert rows[0].audit_metadata["operator_verified"] is True
+    assert rows[0].actor_type == "user"
+    assert rows[0].actor_id == "tester"
 
     events = (
         await db_session.execute(
@@ -338,11 +345,9 @@ async def test_failed_recovery_rejects_stale_expected_status(db_session):
     with pytest.raises(svc.StaleOrderStateError):
         await svc.recover_failed(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             failure_reason="stock_unavailable",
-            operator_verified=True,
-            actor_id="tester",
         )
     await db_session.rollback()
 
@@ -362,11 +367,9 @@ async def test_failed_recovery_rolls_back_on_late_failure(db_session, monkeypatc
     with pytest.raises(RuntimeError):
         await svc.recover_failed(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order_id,
             failure_reason="stock_unavailable",
-            operator_verified=True,
-            actor_id="tester",
         )
 
     await db_session.rollback()
@@ -392,13 +395,10 @@ async def test_unpaid_cancellation_does_not_touch_payment(db_session):
 
     await svc.transition(
         db_session,
-        workspace_id=order.workspace_id,
+        principal=ADMIN,
         order_id=order.id,
         dimension="order",
         target_status="cancelled",
-        actor_type="user",
-        actor_id="tester",
-        source="admin",
         expected_current_status="created",
     )
     await db_session.commit()
@@ -417,13 +417,10 @@ async def test_paid_cancellation_keeps_payment_until_refund_completes(db_session
 
     await svc.transition(
         db_session,
-        workspace_id=order.workspace_id,
+        principal=ADMIN,
         order_id=order.id,
         dimension="order",
         target_status="cancelled",
-        actor_type="user",
-        actor_id="tester",
-        source="admin",
         expected_current_status="created",
     )
     await db_session.commit()
@@ -442,13 +439,10 @@ async def test_delivered_order_stays_delivered_while_refund_happens(db_session):
 
     await svc.transition(
         db_session,
-        workspace_id=order.workspace_id,
+        principal=ADMIN,
         order_id=order.id,
         dimension="payment",
         target_status="refunded",
-        actor_type="user",
-        actor_id="tester",
-        source="admin",
         expected_current_status="paid",
     )
     await db_session.commit()
@@ -470,13 +464,10 @@ async def test_b2b_fulfilment_requires_tracking(db_session):
     with pytest.raises(svc.TrackingRequiredForB2BError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             dimension="fulfillment",
             target_status="fulfilled",
-            actor_type="user",
-            actor_id="tester",
-            source="admin",
         )
 
 
@@ -487,13 +478,10 @@ async def test_b2b_fulfilment_accepts_tracking_from_snapshot(db_session):
 
     await svc.transition(
         db_session,
-        workspace_id=order.workspace_id,
+        principal=ADMIN,
         order_id=order.id,
         dimension="fulfillment",
         target_status="fulfilled",
-        actor_type="user",
-        actor_id="tester",
-        source="admin",
     )
     await db_session.commit()
 
@@ -515,13 +503,10 @@ async def test_stale_expected_status_is_rejected(db_session):
     with pytest.raises(svc.StaleOrderStateError) as excinfo:
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             dimension="order",
             target_status="cancelled",
-            actor_type="user",
-            actor_id="tester",
-            source="admin",
             expected_current_status="created",
         )
     assert excinfo.value.current_status == "confirmed"
@@ -552,13 +537,10 @@ async def test_two_sessions_race_yields_one_winner():
                 try:
                     result = await svc.transition(
                         session,
-                        workspace_id=WORKSPACE,
+                        principal=_principal(user_id=actor),
                         order_id=order_id,
                         dimension="order",
                         target_status="confirmed",
-                        actor_type="user",
-                        actor_id=actor,
-                        source="admin",
                         expected_current_status="created",
                     )
                     await session.commit()
@@ -633,13 +615,10 @@ async def test_reused_key_with_different_body_is_rejected(db_session):
     with pytest.raises(svc.IdempotencyKeyReusedError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             dimension="order",
             target_status="cancelled",
-            actor_type="user",
-            actor_id="tester",
-            source="admin",
             idempotency_key="req-2",
         )
 
@@ -650,13 +629,10 @@ async def test_idempotency_fingerprint_covers_metadata(db_session):
 
     await svc.transition(
         db_session,
-        workspace_id=order.workspace_id,
+        principal=ADMIN,
         order_id=order.id,
         dimension="fulfillment",
         target_status="fulfilled",
-        actor_type="user",
-        actor_id="tester",
-        source="admin",
         idempotency_key="key-md",
         metadata={"tracking_number": "1Z-A"},
     )
@@ -665,13 +641,10 @@ async def test_idempotency_fingerprint_covers_metadata(db_session):
     with pytest.raises(svc.IdempotencyKeyReusedError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             dimension="fulfillment",
             target_status="fulfilled",
-            actor_type="user",
-            actor_id="tester",
-            source="admin",
             idempotency_key="key-md",
             metadata={"tracking_number": "1Z-B"},
         )
@@ -710,31 +683,51 @@ async def test_transition_leaves_the_commit_to_the_caller(db_session):
 async def test_manual_override_requires_user_actor_and_reason(db_session):
     order = await _make_order(db_session, status="unknown")
 
-    # A non-human actor cannot claim a manual override.
-    with pytest.raises(svc.ManualOverrideForbiddenError):
+    # A system principal never holds the override permission, so an unknown
+    # status is reported as needing human attention.
+    with pytest.raises(svc.ManualInterventionRequiredError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=SYSTEM,
             order_id=order.id,
             dimension="order",
             target_status="confirmed",
-            actor_type="system",
-            actor_id="sync",
-            source="manual_override",
             reason="pretend human",
+        )
+
+    # An operations role is human but lacks the override permission.
+    with pytest.raises(svc.ManualInterventionRequiredError):
+        await svc.transition(
+            db_session,
+            principal=OPERATIONS,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+            reason="ordinary operator attempt",
+        )
+
+    # An agent principal can never resolve it either.
+    agent = principal_from_system(
+        name="agent-1", workspace_id=WORKSPACE, actor_type=ActorType.AGENT
+    )
+    with pytest.raises(svc.ManualInterventionRequiredError):
+        await svc.transition(
+            db_session,
+            principal=agent,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+            reason="agent attempt",
         )
 
     # A human override without a recorded reason is refused.
     with pytest.raises(svc.MissingFailureReasonError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             dimension="order",
             target_status="confirmed",
-            actor_type="user",
-            actor_id="tester",
-            source="manual_override",
         )
 
     await db_session.rollback()
@@ -745,13 +738,10 @@ async def test_manual_override_resolves_unknown(db_session):
 
     result = await svc.transition(
         db_session,
-        workspace_id=order.workspace_id,
+        principal=ADMIN,
         order_id=order.id,
         dimension="order",
         target_status="confirmed",
-        actor_type="user",
-        actor_id="tester",
-        source="manual_override",
         reason="verified with carrier, order is valid",
     )
     await db_session.commit()
@@ -780,13 +770,10 @@ async def test_manual_override_cannot_bypass_b2b_tracking(db_session):
     with pytest.raises(svc.TrackingRequiredForB2BError):
         await svc.transition(
             db_session,
-            workspace_id=order.workspace_id,
+            principal=ADMIN,
             order_id=order.id,
             dimension="fulfillment",
             target_status="fulfilled",
-            actor_type="user",
-            actor_id="tester",
-            source="manual_override",
             reason="force fulfilled without tracking",
         )
     await db_session.rollback()
@@ -798,13 +785,10 @@ async def test_manual_override_still_enforces_workspace(db_session):
     with pytest.raises(svc.OrderNotFoundError):
         await svc.transition(
             db_session,
-            workspace_id=OTHER_WORKSPACE,
+            principal=_principal(workspace_id=OTHER_WORKSPACE),
             order_id=order.id,
             dimension="order",
             target_status="confirmed",
-            actor_type="user",
-            actor_id="tester",
-            source="manual_override",
             reason="cross tenant attempt",
         )
     await db_session.rollback()
@@ -821,13 +805,10 @@ async def test_cross_workspace_lookup_is_not_found(db_session):
     with pytest.raises(svc.OrderNotFoundError):
         await svc.transition(
             db_session,
-            workspace_id=OTHER_WORKSPACE,
+            principal=_principal(workspace_id=OTHER_WORKSPACE),
             order_id=order.id,
             dimension="order",
             target_status="confirmed",
-            actor_type="user",
-            actor_id="tester",
-            source="admin",
         )
 
 
@@ -935,6 +916,137 @@ async def test_audit_rows_reject_update_delete_and_truncate():
             assert rows[0].to_status == "confirmed"
     finally:
         await engine.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# Trusted authorization context (1-B0)
+# --------------------------------------------------------------------------- #
+
+
+async def test_identity_cannot_be_passed_as_request_fields(db_session):
+    """actor_type / actor_id / source are not parameters any more.
+
+    If they were, a request body could claim to be a human doing a manual
+    override. The service signature makes that unrepresentable.
+    """
+    order = await _make_order(db_session)
+
+    with pytest.raises(TypeError):
+        await svc.transition(  # type: ignore[call-arg]
+            db_session,
+            principal=ADMIN,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+            actor_type="user",
+            source="manual_override",
+        )
+    await db_session.rollback()
+
+
+async def test_viewer_cannot_change_status(db_session):
+    order = await _make_order(db_session)
+
+    with pytest.raises(PermissionDeniedError):
+        await svc.transition(
+            db_session,
+            principal=VIEWER,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+        )
+    await db_session.rollback()
+
+
+async def test_system_principal_cannot_recover_or_override():
+    """Server-side workers never hold the human-only permissions."""
+    assert not SYSTEM.has(PERM_OMS_RECOVER_FAILED)
+    assert not SYSTEM.has(PERM_OMS_MANUAL_OVERRIDE)
+    assert not VIEWER.has(PERM_OMS_RECOVER_FAILED)
+
+
+async def test_audit_source_is_derived_from_the_principal_channel(db_session):
+    order = await _make_order(db_session)
+
+    batch_principal = _principal(channel="batch", user_id="batch-runner")
+    await svc.transition(
+        db_session,
+        principal=batch_principal,
+        order_id=order.id,
+        dimension="order",
+        target_status="confirmed",
+    )
+    await db_session.commit()
+
+    row = (
+        await db_session.execute(
+            select(OrderStatusHistory).where(OrderStatusHistory.order_id == order.id)
+        )
+    ).scalars().one()
+    assert row.source == "batch"
+    assert row.actor_id == "batch-runner"
+    assert row.actor_type == "user"
+
+
+async def test_idempotency_replay_still_requires_permission(db_session):
+    """A key match must not let a caller who lost access read a past result."""
+    order = await _make_order(db_session)
+
+    await svc.transition(
+        db_session,
+        principal=ADMIN,
+        order_id=order.id,
+        dimension="order",
+        target_status="confirmed",
+        idempotency_key="shared-key",
+    )
+    await db_session.commit()
+
+    with pytest.raises(PermissionDeniedError):
+        await svc.transition(
+            db_session,
+            principal=VIEWER,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+            idempotency_key="shared-key",
+        )
+
+
+async def test_cross_workspace_principal_is_not_found(db_session):
+    order = await _make_order(db_session)
+    outsider = _principal(workspace_id=OTHER_WORKSPACE, role="admin")
+
+    with pytest.raises(svc.OrderNotFoundError):
+        await svc.transition(
+            db_session,
+            principal=outsider,
+            order_id=order.id,
+            dimension="order",
+            target_status="confirmed",
+        )
+    await db_session.rollback()
+
+
+async def test_status_history_requires_read_permission(db_session):
+    order = await _make_order(db_session)
+    await svc.transition(
+        db_session,
+        principal=ADMIN,
+        order_id=order.id,
+        dimension="order",
+        target_status="confirmed",
+    )
+    await db_session.commit()
+
+    rows = await svc.list_status_history(
+        db_session, principal=VIEWER, order_id=order.id
+    )
+    assert len(rows) == 1
+
+    denied = _principal(role="nobody", user_id="nobody-1")
+    with pytest.raises(PermissionDeniedError):
+        await svc.list_status_history(db_session, principal=denied, order_id=order.id)
 
 
 # --------------------------------------------------------------------------- #
