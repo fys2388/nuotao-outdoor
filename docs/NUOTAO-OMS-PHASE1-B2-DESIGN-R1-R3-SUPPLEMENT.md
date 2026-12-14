@@ -66,19 +66,51 @@ def derive_batch_id(workspace_id: UUID, batch_key: str) -> str:
 
 **关键**：因为 `batch_id` 由 `batch_key` 确定性派生，重试时新旧记录天然共享同一 `batch_id`，不存在"重放项被错误归属到新批次"的问题。
 
-### 1.5 响应
+### 1.5 两个独立问题的区分（R1 修订）
+
+> **`batch_id` 是否稳定，与订单级重试是否安全，是两个不同的问题。**
+
+| 问题 | 判定依据 |
+|---|---|
+| **`batch_id` 跨请求是否稳定** | 是否有 `batch_key` |
+| **订单级重试是否安全** | 是否有任何幂等键（`batch_key` 或 `items[].idempotency_key`） |
+
+因此：
+
+| 客户端提供 | `batch_id` 稳定性 | `retry_safe`（**订单级语义**） |
+|---|---|---|
+| `batch_key` + per-item key | **稳定**（确定性派生） | `true` |
+| 仅 `batch_key` | **稳定** | `true`（派生每笔键） |
+| **仅 per-item key** | **不稳定**（一次性 UUID） | **`true`**（订单级幂等仍成立） |
+| 两者都不提供 | 不稳定 | **`false`** |
+
+**关键**：`retry_safe` **只表示订单级幂等重试保障**，不表示：
+- 批次响应缓存可用
+- 批次整体原子性
+- `batch_id` 跨请求稳定
+
+### 1.6 `batch_key` 校验
+
+| 校验 | 规则 |
+|---|---|
+| 非空 | 空字符串或仅空白 → 422 `INVALID_BATCH_KEY` |
+| 长度 | 1 ≤ len ≤ 128 |
+| 字符集 | 仅 `[A-Za-z0-9_:.-]`，避免注入与不可见字符 |
+
+### 1.7 响应
 
 ```json
 {
   "batch_key": "client-key-or-null",
   "batch_id": "b_3f9a...",
+  "batch_id_stable": true,
   "retry_safe": true,
   "total": 3, "succeeded": 2, "failed": 1, "skipped": 0,
   "results": [...]
 }
 ```
 
-`retry_safe=false` 当且仅当 `batch_key` 缺失。
+`batch_id_stable` 与 `retry_safe` 分开表达，避免混淆。
 
 ---
 
@@ -107,12 +139,14 @@ def derive_batch_id(workspace_id: UUID, batch_key: str) -> str:
 
 ### 2.3 幂等键派生规则
 
-| 客户端提供 | 派生方式 | `retry_safe` |
-|---|---|---|
-| `batch_key` + `items[].idempotency_key` | 直接使用每笔键 | `true` |
-| 仅 `batch_key` | `item_key = f"{batch_key}:{order_id}"` | `true` |
-| 仅 `items[].idempotency_key` | 直接使用每笔键 | `true` |
-| **两者都不提供** | `item_key = None`（不参与幂等） | **`false`**，响应 `warnings` 含 `NO_IDEMPOTENCY_KEY` |
+| 客户端提供 | 派生方式 | `retry_safe`（订单级） | `batch_id` 稳定 |
+|---|---|---|---|
+| `batch_key` + `items[].idempotency_key` | 直接使用每笔键 | `true` | `true` |
+| 仅 `batch_key` | `item_key = f"{batch_key}:{order_id}"` | `true` | `true` |
+| 仅 `items[].idempotency_key` | 直接使用每笔键 | `true` | **`false`** |
+| **两者都不提供** | `item_key = None`（不参与幂等） | **`false`** + `NO_IDEMPOTENCY_KEY` | `false` |
+
+> `retry_safe` 恒表示**订单级幂等重试保障**，与 `batch_id` 稳定性无关。
 
 ### 2.4 响应中的能力声明
 
@@ -122,7 +156,8 @@ def derive_batch_id(workspace_id: UUID, batch_key: str) -> str:
     "per_item": true,
     "batch_response_cache": false,
     "retry_safe": true,
-    "note": "Per-order idempotency only; batch-level response caching is not implemented in this phase."
+    "batch_id_stable": true,
+    "note": "Per-order idempotency only; batch-level response caching is not implemented in this phase. retry_safe means order-level retry safety, not batch-wide atomicity."
   }
 }
 ```
@@ -137,8 +172,62 @@ def derive_batch_id(workspace_id: UUID, batch_key: str) -> str:
 |---|---|---|---|
 | **A. 业务失败** | `OrderStatusError` 及其子类 | 该笔 `rollback()`，记为业务失败 | `failed` + `error_code` + `http_status` |
 | **B. 已知基础设施异常** | `OperationalError`（连接断开/超时）、`DBAPIError`（非完整性） | 该笔 `rollback()`；**记录 ERROR 日志**；该笔标记为可重试失败 | `failed` + `error_code="INFRASTRUCTURE_ERROR"` + `retryable=true` |
-| **C. 提交阶段不确定** | `commit()` 抛出异常 | **不能假定已回滚**；该笔标记为**结果不确定** | `uncertain` + `error_code="COMMIT_OUTCOME_UNKNOWN"` + `retryable=true` |
+| **C. 提交阶段不确定** | `commit()` 抛出异常 | **不能假定已回滚**；**废弃该 session**；该笔标记为**结果不确定** | `uncertain` + `error_code="COMMIT_OUTCOME_UNKNOWN"` + `retryable=true` |
 | **D. 未预期异常** | 其他 `Exception` | 完整异常日志 + `trace_id`；**不得静默吞掉**；**整批中止** | `uncertain` + `error_code="UNEXPECTED_ERROR"` |
+
+### 3.1a `IntegrityError` 的单独分类（R3-A）
+
+`IntegrityError` **不能整体归为普通业务失败**。
+
+| 子类 | 判定 | 处理 |
+|---|---|---|
+| **已识别的业务约束** | 约束名在已知白名单内（如 `uq_osh_idempotency`）且业务语义明确 | 映射为对应业务错误（如 `IDEMPOTENCY_KEY_REUSED`），该笔 `failed`，**继续** |
+| **未知完整性冲突** | 约束名不在白名单，或无法确定业务语义 | **不得伪装成普通 `failed`**；记录 ERROR 日志 + `trace_id`；标记 `uncertain` + `error_code="UNKNOWN_INTEGRITY_ERROR"`；**中止整批** |
+
+> 不能因为数据库约束名称不同，就错误地把基础设施或程序缺陷解释成订单状态冲突。
+
+**已知约束白名单**（本阶段）：
+
+```python
+KNOWN_BUSINESS_INTEGRITY_CONSTRAINTS: frozenset[str] = frozenset({
+    "uq_osh_idempotency",   # 由 transition() 内部转换为 IDEMPOTENCY_KEY_REUSED
+    "fk_osh_order_workspace",  # 由 transition() 内部转换为 OrderNotFoundError
+})
+```
+
+实际上 `transition()` 内部已经处理了这两类；批量层只需**识别剩余未知 `IntegrityError`** 并中止。
+
+### 3.1b `commit` 异常后的 session 隔离（R3-B）
+
+`commit()` 抛异常后：
+
+| 禁止 | 原因 |
+|---|---|
+| 假设事务已回滚 | 提交结果不确定 |
+| 在同一 session 上继续处理下一笔 | 连接状态不可信 |
+| 复用该 session | 可能携带半提交状态 |
+
+**要求**：
+
+1. 立即标记 `uncertain` + `COMMIT_OUTCOME_UNKNOWN`
+2. **丢弃（不关闭复用）该 session** —— 由 `async with` 退出时销毁
+3. **中止整批**
+4. 后续重试使用**完全相同的订单级 `idempotency_key`**（**不依赖 `batch_id`**）
+5. 已提交订单通过现有幂等记录识别为 `replayed`；未提交订单重新执行
+
+### 3.1c 异常分类优先级（R3-C）
+
+按以下优先级处理：
+
+1. 已知业务异常（`OrderStatusError`）
+2. 已明确识别的业务完整性约束异常（白名单内）
+3. 提交结果不确定异常
+4. 已知基础设施异常（`OperationalError`、非完整性 `DBAPIError`）
+5. 未预期异常
+
+**若无法确定异常归属 → 采用中止策略，不允许降级为普通业务失败。**
+
+**日志要求**：保留足够诊断信息，但**不得**写入数据库连接凭据、认证令牌或敏感请求数据。
 
 ### 3.2 关键区分：业务失败 vs 系统故障
 
