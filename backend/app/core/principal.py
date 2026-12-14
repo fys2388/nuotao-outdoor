@@ -25,6 +25,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from uuid import UUID
 
+from app.core.identity import (
+    PermissionDeniedError as _IdentityPermissionDeniedError,
+)
+
 # --------------------------------------------------------------------------- #
 # Permission codes
 # --------------------------------------------------------------------------- #
@@ -93,8 +97,14 @@ class ActorType(StrEnum):
     INTEGRATION = "integration"
 
 
-class PermissionDeniedError(Exception):
-    """The verified principal lacks the permission for this operation."""
+class PermissionDeniedError(_IdentityPermissionDeniedError):
+    """The verified principal lacks the permission for this operation.
+
+    Subclasses :class:`app.core.identity.PermissionDeniedError` so the existing
+    FastAPI handler in ``app.main`` maps it to 403 without a second handler
+    being registered. The extra attributes carry the denied permission and the
+    actor for structured logging.
+    """
 
     code = "PERMISSION_DENIED"
 
