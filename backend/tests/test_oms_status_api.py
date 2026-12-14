@@ -45,7 +45,14 @@ def _user(role: str, *, user_id: str = "u-1") -> UserResponse:
 
 @pytest.fixture()
 def api_as(api_client):
-    """Switch the authenticated role for the following requests."""
+    """Switch the authenticated role for the following requests.
+
+    The overrides installed here are restored on teardown, otherwise a later
+    test that expects an unauthenticated request (for example the P1
+    authorization matrix) would inherit this fixture's fake user.
+    """
+    original_user = app.dependency_overrides.get(get_current_user)
+    original_ws = app.dependency_overrides.get(get_current_workspace_id)
 
     def _switch(
         role: str, *, user_id: str = "u-1", workspace_id: UUID = WORKSPACE
@@ -56,7 +63,16 @@ def api_as(api_client):
         app.dependency_overrides[get_current_workspace_id] = lambda: workspace_id
         return api_client
 
-    return _switch
+    yield _switch
+
+    if original_user is not None:
+        app.dependency_overrides[get_current_user] = original_user
+    else:
+        app.dependency_overrides.pop(get_current_user, None)
+    if original_ws is not None:
+        app.dependency_overrides[get_current_workspace_id] = original_ws
+    else:
+        app.dependency_overrides.pop(get_current_workspace_id, None)
 
 
 @pytest.fixture()
@@ -187,9 +203,8 @@ def test_operator_cannot_manual_override(api_as, make_order):
             "reason": "operator attempt",
         },
     )
-    # Without the override permission the service reports "needs a human",
-    # which maps to 409; a stricter implementation may deny earlier with 403.
-    assert response.status_code in (403, 409)
+    assert response.status_code == 403
+    assert response.json()["code"] == "PERMISSION_DENIED"
 
 
 def test_admin_can_manual_override_with_a_reason(api_as, make_order):
@@ -404,3 +419,164 @@ def test_allowed_transitions_cross_workspace_is_404(api_as, make_order):
         f"{BASE}/{order_id}/allowed-transitions"
     )
     assert response.status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# B1-R1: an idempotent replay must not launder a special permission
+# --------------------------------------------------------------------------- #
+
+
+def _audit_rows(query, order_id):
+    return query(
+        select(OrderStatusHistory).where(OrderStatusHistory.order_id == order_id)
+    )
+
+
+def _log_rows(query, order_id):
+    return query(select(OperationLog).where(OperationLog.target_id == str(order_id)))
+
+
+def _event_rows(query, order_id):
+    return query(
+        select(OutboxEvent).where(OutboxEvent.aggregate_id == str(order_id))
+    )
+
+
+def test_operator_cannot_replay_an_admin_recovery(api_as, make_order, query):
+    """A: replaying failed->fulfilling needs update + recover_failed."""
+    order_id = make_order(status="failed")
+    payload = {
+        "dimension": "order",
+        "target_status": "fulfilling",
+        "metadata": {"failure_reason": "stock_unavailable"},
+    }
+
+    admin = api_as("admin", user_id="admin-1")
+    first = admin.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K1"}
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["replayed"] is False
+
+    before_history = len(_audit_rows(query, order_id))
+    before_logs = len(_log_rows(query, order_id))
+    before_events = len(_event_rows(query, order_id))
+
+    operator = api_as("operator", user_id="op-1")
+    replay = operator.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K1"}
+    )
+
+    assert replay.status_code == 403
+    body = replay.json()
+    assert body["code"] == "PERMISSION_DENIED"
+    assert "history_id" not in body
+    assert "replayed" not in body
+
+    assert len(_audit_rows(query, order_id)) == before_history
+    assert len(_log_rows(query, order_id)) == before_logs
+    assert len(_event_rows(query, order_id)) == before_events
+
+
+def test_operator_cannot_replay_an_admin_manual_override(api_as, make_order, query):
+    """B: replaying unknown->confirmed needs update + manual_override."""
+    order_id = make_order(status="unknown")
+    payload = {
+        "dimension": "order",
+        "target_status": "confirmed",
+        "reason": "verified with the carrier",
+    }
+
+    admin = api_as("admin", user_id="admin-2")
+    first = admin.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K2"}
+    )
+    assert first.status_code == 200, first.text
+
+    before_history = len(_audit_rows(query, order_id))
+
+    operator = api_as("operator", user_id="op-2")
+    replay = operator.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K2"}
+    )
+
+    assert replay.status_code == 403
+    body = replay.json()
+    assert body["code"] == "PERMISSION_DENIED"
+    assert "history_id" not in body
+    assert "replayed" not in body
+    assert len(_audit_rows(query, order_id)) == before_history
+
+
+def test_admin_can_replay_its_own_recovery(api_as, make_order):
+    """C: the original actor keeps working; replay stays idempotent."""
+    order_id = make_order(status="failed")
+    payload = {
+        "dimension": "order",
+        "target_status": "fulfilling",
+        "metadata": {"failure_reason": "stock_unavailable"},
+    }
+    admin = api_as("admin", user_id="admin-3")
+    first = admin.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K3"}
+    )
+    assert first.status_code == 200, first.text
+
+    second = admin.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K3"}
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["replayed"] is True
+    assert second.json()["history_id"] == first.json()["history_id"]
+
+
+def test_admin_can_replay_its_own_manual_override(api_as, make_order):
+    order_id = make_order(status="unknown")
+    payload = {
+        "dimension": "order",
+        "target_status": "confirmed",
+        "reason": "verified with the carrier",
+    }
+    admin = api_as("admin", user_id="admin-4")
+    first = admin.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K4"}
+    )
+    assert first.status_code == 200, first.text
+
+    second = admin.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K4"}
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["replayed"] is True
+
+
+def test_operator_replay_of_an_ordinary_transition_still_replays(api_as, make_order):
+    """C: an ordinary transition keeps the plain idempotency contract."""
+    order_id = make_order()
+    payload = {"dimension": "order", "target_status": "confirmed"}
+    operator = api_as("operator", user_id="op-3")
+    first = operator.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K5"}
+    )
+    assert first.status_code == 200, first.text
+
+    second = operator.post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K5"}
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["replayed"] is True
+    assert second.json()["history_id"] == first.json()["history_id"]
+
+
+def test_viewer_cannot_replay_any_existing_operation(api_as, make_order):
+    """C: a read-only principal is refused even for a stored result."""
+    order_id = make_order()
+    payload = {"dimension": "order", "target_status": "confirmed"}
+    api_as("admin", user_id="admin-5").post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K6"}
+    )
+    response = api_as("viewer", user_id="viewer-1").post(
+        f"{BASE}/{order_id}/status", json=payload, headers={"Idempotency-Key": "K6"}
+    )
+    assert response.status_code == 403
+    assert "history_id" not in response.json()

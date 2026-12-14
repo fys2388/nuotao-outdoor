@@ -245,9 +245,14 @@ async def test_refunded_is_not_a_reachable_order_status(db_session):
 
 
 async def test_unknown_status_refuses_automatic_transition(db_session):
+    """A worker without the override permission cannot resolve ``unknown``.
+
+    B1-R1/R2 aligned this with the API contract: missing authority is a
+    permission failure (403), not a business conflict (409).
+    """
     order = await _make_order(db_session, status="unknown")
 
-    with pytest.raises(svc.ManualInterventionRequiredError):
+    with pytest.raises(PermissionDeniedError):
         await svc.transition(
             db_session,
             principal=SYSTEM,
@@ -684,9 +689,8 @@ async def test_transition_leaves_the_commit_to_the_caller(db_session):
 async def test_manual_override_requires_user_actor_and_reason(db_session):
     order = await _make_order(db_session, status="unknown")
 
-    # A system principal never holds the override permission, so an unknown
-    # status is reported as needing human attention.
-    with pytest.raises(svc.ManualInterventionRequiredError):
+    # A system principal never holds the override permission.
+    with pytest.raises(PermissionDeniedError):
         await svc.transition(
             db_session,
             principal=SYSTEM,
@@ -697,7 +701,7 @@ async def test_manual_override_requires_user_actor_and_reason(db_session):
         )
 
     # An operations role is human but lacks the override permission.
-    with pytest.raises(svc.ManualInterventionRequiredError):
+    with pytest.raises(PermissionDeniedError):
         await svc.transition(
             db_session,
             principal=OPERATIONS,

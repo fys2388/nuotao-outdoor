@@ -397,6 +397,38 @@ async def _load_order_for_update(
     return order
 
 
+def _require_permissions_for_recorded_transition(
+    principal: Principal, record: OrderStatusHistory
+) -> None:
+    """Re-check the permissions of the transition that produced ``record``.
+
+    A replay must not become a privilege-escalation channel. The original
+    transition's identity is read from the **persisted** row — ``from_status``,
+    ``to_status`` and ``dimension`` — never from anything the current caller
+    supplies, so shaping the request cannot lower the requirement.
+
+    * ``order`` + ``failed -> fulfilling`` needs ``update + recover_failed``;
+    * a transition starting from ``unknown`` needs ``update + manual_override``
+      and a human actor;
+    * anything else is an ordinary transition and needs only ``update``, which
+      the caller already passed before this point.
+    """
+    if (
+        record.dimension == "order"
+        and record.from_status == "failed"
+        and record.to_status == "fulfilling"
+    ):
+        principal.require_all(PERM_OMS_STATUS_UPDATE, PERM_OMS_RECOVER_FAILED)
+        return
+
+    if record.from_status == "unknown":
+        principal.require_all(PERM_OMS_STATUS_UPDATE, PERM_OMS_MANUAL_OVERRIDE)
+        if not principal.is_human():
+            raise ManualOverrideForbiddenError(
+                "replaying a manual override requires a human actor"
+            )
+
+
 async def _find_replayed(
     session: AsyncSession,
     *,
@@ -494,6 +526,10 @@ async def transition(
                     f"idempotency key {idempotency_key!r} was already used for a "
                     "different request"
                 )
+            # Permission is re-checked against the persisted row before the
+            # stored result is returned, so an operator cannot replay an admin's
+            # recovery or manual override to read its history_id.
+            _require_permissions_for_recorded_transition(principal, existing)
             return TransitionResult(
                 order_id=existing.order_id,
                 dimension=existing.dimension,
@@ -522,11 +558,9 @@ async def transition(
     # audit source is set here, from the server-side decision, never from the
     # request.
     if from_status == "unknown":
-        if not principal.has(PERM_OMS_MANUAL_OVERRIDE):
-            raise ManualInterventionRequiredError(
-                f"{dimension} status is 'unknown'; a human holding "
-                f"{PERM_OMS_MANUAL_OVERRIDE} must resolve it"
-            )
+        # Missing authority is a permission failure (403), not a business
+        # conflict; only an unverified or unauthorised caller hits this branch.
+        principal.require(PERM_OMS_MANUAL_OVERRIDE)
         if not principal.is_human():
             raise ManualOverrideForbiddenError(
                 "manual_override is reserved for a human actor; "

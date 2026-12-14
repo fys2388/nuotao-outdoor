@@ -19,6 +19,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import CurrentPrincipal
@@ -253,13 +254,22 @@ async def get_allowed_transitions(
     """
     principal.require("oms.order.status.read")
 
-    order = await session.get(Order, order_id)
-    if order is None or order.workspace_id != principal.workspace_id:
-        # Absent and foreign-workspace are indistinguishable so existence never
-        # leaks across tenants.
+    # Query with the tenant predicate instead of loading by primary key and
+    # comparing afterwards: a foreign-workspace order is then never fetched at
+    # all, and absent and foreign are indistinguishable to the caller.
+    column = getattr(Order, _DIMENSION_FIELDS[dimension])
+    row = (
+        await session.execute(
+            select(column).where(
+                Order.id == order_id,
+                Order.workspace_id == principal.workspace_id,
+            )
+        )
+    ).first()
+    if row is None:
         raise order_status_service.OrderNotFoundError(str(order_id))
 
-    current = getattr(order, _DIMENSION_FIELDS[dimension])
+    current = row[0]
     return AllowedTransitionsOut(
         order_id=order_id,
         dimension=dimension,
