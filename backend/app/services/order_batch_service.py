@@ -143,14 +143,29 @@ def derive_batch_id(workspace_id: UUID, batch_key: str) -> str:
     return f"b_{hashlib.sha256(blob).hexdigest()[:24]}"
 
 
+def derive_item_key(batch_key: str, order_id: UUID) -> str:
+    """Stable per-order idempotency key of bounded length.
+
+    ``f"{batch_key}:{order_id}"`` could reach 165 characters (128 + 1 + 36) and
+    overflow the ``String(128)`` column, which would surface as an integrity
+    error and abort the batch. Hashing keeps the length fixed at 67 while
+    remaining deterministic per ``(batch_key, order_id)`` pair.
+    """
+    blob = f"{batch_key}:{order_id}".encode()
+    return f"b2_{hashlib.sha256(blob).hexdigest()}"
+
+
 def resolve_item_key(
     *, batch_key: str | None, item_key: str | None, order_id: UUID
 ) -> str | None:
-    """Per-order idempotency key, or ``None`` when the caller supplied nothing."""
+    """Per-order idempotency key, or ``None`` when the caller supplied nothing.
+
+    An explicit per-item key always wins over the derived one.
+    """
     if item_key:
         return item_key
     if batch_key:
-        return f"{batch_key}:{order_id}"
+        return derive_item_key(batch_key, order_id)
     return None
 
 
