@@ -597,3 +597,73 @@ async def select_retryable(
         )
 
     return RetrySelection(parent=parent, retryable=retryable, refused=refused)
+
+
+# --------------------------------------------------------------------------- #
+# B3-C: CSV export
+#
+# The export is bounded and streamed. The count is taken first so an over-limit
+# request is refused before a single byte of CSV is produced — a truncated file
+# that looks complete is worse than an error. The rows are then read in batches,
+# so a 10,000-row export does not become a 10,000-object list in memory.
+# --------------------------------------------------------------------------- #
+
+#: Hard ceiling on one export. Beyond this the caller must narrow the operation
+#: rather than receive a file whose size depends on how busy the batch was.
+MAX_EXPORT_ROWS = 10_000
+
+#: Rows fetched per round trip. Large enough to amortise the query, small enough
+#: that the peak object count stays flat regardless of the export size.
+EXPORT_BATCH_SIZE = 500
+
+#: Export order. ``order_id`` is stable and unique inside one operation, so
+#: repeating the same export produces the same file.
+EXPORT_ORDER_BY = (BatchOperationItem.order_id.asc(),)
+
+
+async def count_export_items(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    operation_id: UUID,
+) -> int:
+    """How many item rows an export of this operation would contain."""
+    from sqlalchemy import func
+
+    return (
+        await session.execute(
+            select(func.count())
+            .select_from(BatchOperationItem)
+            .where(
+                BatchOperationItem.workspace_id == workspace_id,
+                BatchOperationItem.operation_id == operation_id,
+            )
+        )
+    ).scalar_one()
+
+
+async def iter_export_items(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    operation_id: UUID,
+    batch_size: int = EXPORT_BATCH_SIZE,
+):
+    """Yield the operation's items one row at a time.
+
+    ``session.stream`` keeps the result set on the server and hands back rows as
+    the client consumes them, so memory use follows the batch size rather than
+    the export size. The caller owns the session for the whole iteration.
+    """
+    statement = (
+        select(BatchOperationItem)
+        .where(
+            BatchOperationItem.workspace_id == workspace_id,
+            BatchOperationItem.operation_id == operation_id,
+        )
+        .order_by(*EXPORT_ORDER_BY)
+        .execution_options(yield_per=batch_size)
+    )
+    result = await session.stream(statement)
+    async for row in result.scalars():
+        yield row

@@ -254,11 +254,88 @@ child operation 记录自己的 `dimension` / `target_status` /
 GET /api/v1/oms/batch-operations/{operation_id}/items/export
 ```
 
-列：`order_id, outcome, from_status, to_status, error_code, http_status, replayed, retryable, created_at`
+#### 九个字段（顺序固定，B3-C 裁定）
 
-**流式输出**（`StreamingResponse`），复用 B1 已有的 CSV 导出模式。
+| 序号 | 字段 | 说明 |
+|---|---|---|
+| 1 | `order_id` | 订单 ID |
+| 2 | `outcome` | 执行结果 |
+| 3 | `from_status` | 原状态 |
+| 4 | `to_status` | 目标状态 |
+| 5 | `error_code` | 错误代码 |
+| 6 | `http_status` | HTTP 状态码 |
+| 7 | `replayed` | 是否幂等重放（`true`/`false`） |
+| 8 | `retryable` | 是否允许重提（`true`/`false`） |
+| 9 | `created_at` | ISO 8601 UTC，带 `Z` |
 
-**不包含**：客户姓名、邮箱、地址、金额明细。
+**`created_at` 的来源**：`batch_operation_items` 自身带 `created_at`
+（`DateTime(timezone=True)`，`server_default=func.now()`），因此导出的是
+**item 行的创建时间**，不是 operation 的创建时间。无需为导出修改 B3-A 数据模型。
+
+**明确排除**：客户姓名 / 邮箱 / 电话 / 地址 / 订单备注 / 任何 PII；
+原始 `batch_key`；`request_fingerprint`；`detail`（即使已脱敏）；
+`history_id` / `idempotency_key` / `trace_id`；数据库连接信息与认证信息。
+
+#### 数据范围与状态门槛
+
+- 只导出 `operation_id` 下的 item 行，**所有查询带 `workspace_id`**；
+- 不接受 `item_id` 或任何可扩大范围的参数；
+- 包含全部 outcome（`succeeded` / `failed` / `uncertain` / `skipped` /
+  `not_executed` / `pending`）；
+- **`completed` 与 `aborted` 允许导出**（两者都是终态）；
+- **`running` 返回 409 `OPERATION_NOT_COMPLETED`**——中途导出的文件会被误读为
+  最终结果。
+
+#### 数量上限与流式读取
+
+- `MAX_EXPORT_ROWS = 10_000`；
+- 超限返回 **413 `EXPORT_LIMIT_EXCEEDED`**；
+- **先计数再流式输出**：不允许先吐一部分 CSV 再发现超限；
+- 用 `session.stream()` + `yield_per=EXPORT_BATCH_SIZE` 分批读取，
+  峰值对象数不随导出行数增长；
+- 排序 `order_id ASC`，重复导出得到相同文件。
+
+#### CSV 公式注入防护（强制）
+
+电子表格会在**去掉 CSV 引号之后**把 `=...` 当作公式执行，所以仅靠
+`QUOTE_MINIMAL` 无法防护。唯一可靠的缓解是改变单元格内容。
+
+| 层 | 做法 |
+|---|---|
+| 1 | 识别公式前导字符 `=` `+` `-` `@` |
+| 2 | 先跳过前导空白与控制字符（空格 / TAB / CR / LF / VT / FF / NUL）再判断 |
+| 3 | 命中则在**首字符前**加单引号 `'`（电子表格视为字面量） |
+| 4 | 用 `csv.writer` 处理逗号、引号、换行 |
+| 5 | UTF-8 **带 BOM**（`utf-8-sig`），行终止 `CRLF` |
+
+防护只发生在**输出层**，不修改数据库原始值。
+
+实现位置：`app/core/csv_safety.py`（`sanitize_cell` / `write_row`）。
+B1 的订单导出保留它自己较窄的 `_safe_text`，**本阶段的收紧不影响已验收的
+B1 响应**。
+
+#### 权限
+
+必须**同时**具备：
+
+```
+PERM_OMS_BATCH_STATUS  AND  PERM_OMS_EXPORT
+```
+
+（`oms.order.export`，B3-C 新增）。缺任一返回 403；未知或跨 workspace
+operation 返回 404。`system` / `integration` 等机器身份**不持有**导出权限。
+
+#### 响应头
+
+```
+Content-Type: text/csv; charset=utf-8
+Content-Disposition: attachment; filename="batch-operation-{operation_id}.csv"
+Cache-Control: no-store
+X-Content-Type-Options: nosniff
+```
+
+文件名只由 `operation_id` 派生，不含任何用户可控文本。空结果仍返回带表头的
+合法 CSV。
 
 ---
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import csv
 import io
-from datetime import datetime  # noqa: TC003 - FastAPI resolves query annotations at runtime
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -24,8 +24,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1.deps import CurrentPrincipal
 from app.api.v1.endpoints.auth import require_role
+from app.core import csv_safety
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.principal import PERM_OMS_BATCH_STATUS, PERM_OMS_EXPORT
 from app.core.tracing import get_trace_id
 from app.core.workspace import assert_workspace_access, get_workspace_id
 from app.models.order import Order
@@ -806,6 +808,181 @@ async def list_batch_operation_items(
         page=page,
         page_size=page_size,
         items=[_item_out(row) for row in rows],
+    )
+
+
+# --- B3-C: per-item CSV export ----------------------------------------------
+
+#: Fixed column order approved for this export. Nine fields, no more: every
+#: additional column is another chance to leak something the reviewer excluded,
+#: so the tuple is the single source of truth for both the header and the rows.
+_EXPORT_ITEM_COLUMNS = (
+    "order_id",
+    "outcome",
+    "from_status",
+    "to_status",
+    "error_code",
+    "http_status",
+    "replayed",
+    "retryable",
+    "created_at",
+)
+
+#: Flush threshold. Rows accumulate until this many bytes are buffered, so a
+#: large export becomes a series of chunks instead of one allocation.
+_EXPORT_ITEM_CHUNK_BYTES = 64 * 1024
+
+
+def _export_timestamp(value: datetime | None) -> str:
+    """Render a timestamp as ISO 8601 UTC with a ``Z`` suffix.
+
+    A naive value is treated as UTC: the column is ``DateTime(timezone=True)``,
+    so a naive value can only come from a backend that dropped the offset, and
+    assuming local time would silently shift every row.
+    """
+    if value is None:
+        return ""
+    if value.tzinfo is None:
+        return value.isoformat(timespec="seconds") + "Z"
+    return (
+        value.astimezone(UTC)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _export_item_cells(item) -> tuple[object, ...]:
+    """One CSV row, in :data:`_EXPORT_ITEM_COLUMNS` order.
+
+    ``created_at`` is the item's own creation time, which the model does carry.
+    Nothing here is customer data, the raw batch key, the request fingerprint or
+    the redacted ``detail`` text: the export is an audit artefact, not a payload
+    dump.
+    """
+    return (
+        item.order_id,
+        item.outcome,
+        item.from_status,
+        item.to_status,
+        item.error_code,
+        item.http_status,
+        "true" if item.replayed else "false",
+        "true" if item.retryable else "false",
+        _export_timestamp(item.created_at),
+    )
+
+
+async def _stream_export_items(
+    session,
+    *,
+    workspace_id: UUID,
+    operation_id: UUID,
+):
+    """Yield the CSV document in chunks.
+
+    The header is emitted first so even an empty operation produces a valid file
+    with the right columns. Rows are pulled from the database in batches while
+    the response is being written, so the export never materialises as a list.
+    """
+    buffer = io.StringIO()
+    csv_safety.write_row(buffer, _EXPORT_ITEM_COLUMNS)
+    yield csv_safety.UTF8_BOM + csv_safety.drain(buffer)
+
+    async for item in batch_operation_service.iter_export_items(
+        session, workspace_id=workspace_id, operation_id=operation_id
+    ):
+        csv_safety.write_row(buffer, _export_item_cells(item))
+        if buffer.tell() >= _EXPORT_ITEM_CHUNK_BYTES:
+            yield csv_safety.drain(buffer)
+
+    tail = csv_safety.drain(buffer)
+    if tail:
+        yield tail
+
+
+@router.get(
+    "/batch-operations/{operation_id}/items/export",
+    response_class=StreamingResponse,
+    summary="Export the per-order results of a batch operation as CSV",
+)
+async def export_batch_operation_items(
+    operation_id: UUID,
+    session: DbSession,
+    principal: CurrentPrincipal,
+) -> StreamingResponse:
+    """Download one operation's item results as CSV.
+
+    Two permissions are required together — ``oms.order.batch.status`` to read
+    the batch and ``oms.order.export`` to take data out of the system — and
+    neither substitutes for the other.
+
+    Only a finished operation is exportable. A ``running`` one is refused with
+    409 because its item rows are still being written, and a file captured
+    mid-flight would look like a final result. ``completed`` and ``aborted`` are
+    both final, so both are allowed.
+
+    The row count is checked before streaming starts: an over-limit export fails
+    with 413 instead of returning a truncated file that an operator might trust.
+    """
+    principal.require(PERM_OMS_BATCH_STATUS)
+    principal.require(PERM_OMS_EXPORT)
+
+    operation = await batch_operation_service.get_operation(
+        session,
+        workspace_id=principal.workspace_id,
+        operation_id=operation_id,
+    )
+    if operation is None:
+        # A foreign operation is indistinguishable from a missing one.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="batch operation not found",
+        )
+
+    if operation.status == "running":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "OPERATION_NOT_COMPLETED",
+                "message": (
+                    "the operation is still running; export after it reaches "
+                    "completed or aborted"
+                ),
+            },
+        )
+
+    total = await batch_operation_service.count_export_items(
+        session,
+        workspace_id=principal.workspace_id,
+        operation_id=operation.id,
+    )
+    if total > batch_operation_service.MAX_EXPORT_ROWS:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail={
+                "code": "EXPORT_LIMIT_EXCEEDED",
+                "message": (
+                    f"this operation has {total} items, above the "
+                    f"{batch_operation_service.MAX_EXPORT_ROWS} row export limit"
+                ),
+            },
+        )
+
+    # The filename is derived from the operation id only, so no user-controlled
+    # text can reach the Content-Disposition header.
+    filename = f"batch-operation-{operation.id}.csv"
+    return StreamingResponse(
+        _stream_export_items(
+            session,
+            workspace_id=principal.workspace_id,
+            operation_id=operation.id,
+        ),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

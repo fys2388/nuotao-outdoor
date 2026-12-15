@@ -39,6 +39,11 @@ PERM_OMS_BATCH_STATUS: str = "oms.order.batch.status"
 PERM_OMS_RECOVER_FAILED: str = "oms.order.recover_failed"
 PERM_OMS_MANUAL_OVERRIDE: str = "oms.order.manual_override"
 
+#: Taking data out of the system. Kept separate from the read permissions so a
+#: role can inspect a result in the UI without being able to file it away: an
+#: export leaves the audit boundary the read path stays inside.
+PERM_OMS_EXPORT: str = "oms.order.export"
+
 #: Channel a call arrived through. The audit ``source`` column is derived from
 #: this value, so it must come from the transport, never from the payload.
 CHANNEL_API: str = "api"
@@ -66,7 +71,14 @@ _OPERATOR_PERMISSIONS: frozenset[str] = frozenset(
     }
 )
 
-_ADMIN_PERMISSIONS: frozenset[str] = _OPERATOR_PERMISSIONS | frozenset(
+#: Export is granted to human operators only. A machine identity already reads
+#: these rows through the API, so handing it a file-shaped copy adds no
+#: capability while making "who took this data out" harder to answer.
+_HUMAN_OPERATOR_PERMISSIONS: frozenset[str] = _OPERATOR_PERMISSIONS | frozenset(
+    {PERM_OMS_EXPORT}
+)
+
+_ADMIN_PERMISSIONS: frozenset[str] = _HUMAN_OPERATOR_PERMISSIONS | frozenset(
     {
         PERM_OMS_RECOVER_FAILED,
         PERM_OMS_MANUAL_OVERRIDE,
@@ -80,8 +92,8 @@ _ADMIN_PERMISSIONS: frozenset[str] = _OPERATOR_PERMISSIONS | frozenset(
 #: strips regardless of what is listed here.
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "admin": _ADMIN_PERMISSIONS,
-    "operations": _OPERATOR_PERMISSIONS,
-    "operator": _OPERATOR_PERMISSIONS,
+    "operations": _HUMAN_OPERATOR_PERMISSIONS,
+    "operator": _HUMAN_OPERATOR_PERMISSIONS,
     "system": _OPERATOR_PERMISSIONS,
     "integration": _OPERATOR_PERMISSIONS,
     "viewer": frozenset({PERM_OMS_STATUS_READ}),
