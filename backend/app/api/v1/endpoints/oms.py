@@ -15,7 +15,7 @@ import csv
 import io
 from datetime import datetime  # noqa: TC003 - FastAPI resolves query annotations at runtime
 from typing import Annotated, Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
@@ -834,6 +834,12 @@ async def retry_failed_batch_operation(
     ``new_batch_key`` and records ``parent_operation_id``. The parent operation
     and its items are only read, never rewritten, so the history of what actually
     happened stays intact.
+
+    ``new_batch_key`` is required and is the request identity. Repeating the same
+    key with the same parent and the same item set replays the operation that
+    already exists; the same key against different content is a 409. The server
+    never invents a key, because that would turn a lost response into a second
+    execution of the same order.
     """
     principal.require("oms.order.batch.status")
 
@@ -860,36 +866,33 @@ async def retry_failed_batch_operation(
         ) from exc
 
     parent = selection.parent
+    new_batch_key = body.new_batch_key
 
     # A retry has to be its own request identity. Comparing the derived batch id
     # rather than the raw string also catches a key that differs only in a way
     # that normalises to the same batch.
-    if body.new_batch_key:
-        try:
-            order_batch_service.validate_batch_key(body.new_batch_key)
-        except order_batch_service.BatchKeyError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={"code": "INVALID_BATCH_KEY", "message": str(exc)},
-            ) from exc
-        if (
-            order_batch_service.derive_batch_id(
-                principal.workspace_id, body.new_batch_key
-            )
-            == parent.batch_id
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={
-                    "code": "RETRY_REQUIRES_NEW_BATCH_KEY",
-                    "message": (
-                        "a retry must use a new batch key so its audit identity "
-                        "is not merged with the original attempt"
-                    ),
-                },
-            )
+    try:
+        order_batch_service.validate_batch_key(new_batch_key)
+    except order_batch_service.BatchKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "INVALID_BATCH_KEY", "message": str(exc)},
+        ) from exc
+    if (
+        order_batch_service.derive_batch_id(principal.workspace_id, new_batch_key)
+        == parent.batch_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "RETRY_REQUIRES_NEW_BATCH_KEY",
+                "message": (
+                    "a retry must use a new batch key so its audit identity "
+                    "is not merged with the original attempt"
+                ),
+            },
+        )
 
-    new_batch_key = body.new_batch_key or f"retry-{uuid4().hex}"
     items = [
         order_batch_service.BatchItemRequest(order_id=row.order_id)
         for row in selection.retryable

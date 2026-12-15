@@ -433,16 +433,24 @@ class BatchRetryIn(BaseModel):
     ``parent_operation_id`` is deliberately absent: it is taken from the path and
     written by the server, so a client cannot graft a retry onto an operation it
     does not own.
+
+    ``new_batch_key`` is **required**. The retry is only as idempotent as the
+    request identity the caller supplies: if the server invented a key, a
+    response lost in transit would be retried under a fresh identity, creating a
+    second child operation and executing the order twice. Requiring the key makes
+    "same key, same request" the only way to retry, so a timeout, a double click
+    or a reloaded page all resolve to the operation that already exists.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    new_batch_key: str | None = Field(
-        default=None,
+    new_batch_key: str = Field(
+        ...,
+        min_length=1,
         max_length=128,
         description=(
-            "Must differ from the parent's key. Generated server-side as "
-            "retry-<uuid> when omitted."
+            "Request identity of the retry. Must differ from the parent's key "
+            "and be reused verbatim when the same retry is submitted again."
         ),
     )
     item_ids: list[UUID] | None = Field(

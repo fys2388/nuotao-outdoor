@@ -201,7 +201,7 @@ def test_retry_runs_the_failed_item_and_creates_a_child_operation(
         items=[{"order_id": order_id, "outcome": "failed", "retryable": True}]
     )
 
-    response = api_as("admin").post(_retry_url(parent_id), json={})
+    response = api_as("admin").post(_retry_url(parent_id), json={"new_batch_key": "retry-test"})
     assert response.status_code == 200, response.text
     body = response.json()
 
@@ -210,7 +210,7 @@ def test_retry_runs_the_failed_item_and_creates_a_child_operation(
     assert body["retried_from"] == parent_batch_id
     assert body["batch_id"] != parent_batch_id
     assert body["operation_id"] != str(parent_id)
-    assert body["new_batch_key"].startswith("retry-")
+    assert body["new_batch_key"] == "retry-test"
     assert body["succeeded"] == 1
     assert body["items"][0]["outcome"] == "success"
     assert body["items"][0]["to_status"] == "confirmed"
@@ -236,7 +236,7 @@ def test_retry_refuses_a_failed_item_that_is_not_retryable(
         items=[{"order_id": order_id, "outcome": "failed", "retryable": False}]
     )
 
-    response = api_as("admin").post(_retry_url(parent_id), json={})
+    response = api_as("admin").post(_retry_url(parent_id), json={"new_batch_key": "retry-test"})
     assert response.status_code == 422, response.text
     assert response.json()["detail"]["code"] == "NOTHING_TO_RETRY"
 
@@ -258,7 +258,7 @@ def test_retry_refuses_an_uncertain_item_even_when_flagged_retryable(
         items=[{"order_id": order_id, "outcome": "uncertain", "retryable": True}]
     )
 
-    response = api_as("admin").post(_retry_url(parent_id), json={})
+    response = api_as("admin").post(_retry_url(parent_id), json={"new_batch_key": "retry-test"})
     assert response.status_code == 422, response.text
     assert response.json()["detail"]["code"] == "NOTHING_TO_RETRY"
     assert query(select(Order).where(Order.id == order_id))[0].status == "created"
@@ -280,7 +280,7 @@ def test_retry_refuses_an_uncertain_commit_code(
         ]
     )
 
-    response = api_as("admin").post(_retry_url(parent_id), json={})
+    response = api_as("admin").post(_retry_url(parent_id), json={"new_batch_key": "retry-test"})
     assert response.status_code == 422, response.text
     assert response.json()["detail"]["code"] == "NOTHING_TO_RETRY"
     assert query(select(Order).where(Order.id == order_id))[0].status == "created"
@@ -298,7 +298,7 @@ def test_retry_refuses_every_other_outcome(
         items=[{"order_id": order_id, "outcome": outcome, "retryable": retryable}]
     )
 
-    response = api_as("admin").post(_retry_url(parent_id), json={})
+    response = api_as("admin").post(_retry_url(parent_id), json={"new_batch_key": "retry-test"})
     assert response.status_code == 422, response.text
     assert response.json()["detail"]["code"] == "NOTHING_TO_RETRY"
 
@@ -317,7 +317,7 @@ def test_retry_mixed_operation_only_runs_the_retryable_items(
         ]
     )
 
-    response = api_as("admin").post(_retry_url(parent_id), json={})
+    response = api_as("admin").post(_retry_url(parent_id), json={"new_batch_key": "retry-test"})
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["total"] == 1
@@ -339,7 +339,7 @@ def test_retry_accepts_an_explicit_item_subset(
     )
 
     response = api_as("admin").post(
-        _retry_url(parent_id), json={"item_ids": [str(item_ids[1])]}
+        _retry_url(parent_id), json={"new_batch_key": "retry-subset", "item_ids": [str(item_ids[1])]}
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -365,7 +365,7 @@ def test_retry_refuses_a_subset_containing_a_succeeded_item(
 
     response = api_as("admin").post(
         _retry_url(parent_id),
-        json={"item_ids": [str(item_ids[0]), str(item_ids[1])]},
+        json={"new_batch_key": "retry-subset", "item_ids": [str(item_ids[0]), str(item_ids[1])]},
     )
     assert response.status_code == 422, response.text
     assert response.json()["detail"]["code"] == "ITEM_NOT_RETRYABLE"
@@ -387,7 +387,7 @@ def test_retry_refuses_an_item_from_another_operation(
     )
 
     response = api_as("admin").post(
-        _retry_url(parent_id), json={"item_ids": [str(foreign_item_ids[0])]}
+        _retry_url(parent_id), json={"new_batch_key": "retry-subset", "item_ids": [str(foreign_item_ids[0])]}
     )
     assert response.status_code == 422, response.text
     assert response.json()["detail"]["code"] == "ITEM_NOT_IN_OPERATION"
@@ -406,12 +406,12 @@ def test_retry_returns_404_for_another_workspace(api_as, make_order, seed_operat
         workspace_id=OTHER_WORKSPACE,
     )
 
-    response = api_as("admin").post(_retry_url(parent_id), json={})
+    response = api_as("admin").post(_retry_url(parent_id), json={"new_batch_key": "retry-test"})
     assert response.status_code == 404, response.text
 
 
 def test_retry_returns_404_for_an_unknown_operation(api_as):
-    response = api_as("admin").post(_retry_url(uuid4()), json={})
+    response = api_as("admin").post(_retry_url(uuid4()), json={"new_batch_key": "retry-test"})
     assert response.status_code == 404, response.text
 
 
@@ -421,7 +421,7 @@ def test_retry_requires_the_batch_permission(api_as, make_order, seed_operation)
         items=[{"order_id": order_id, "outcome": "failed", "retryable": True}]
     )
 
-    response = api_as("viewer").post(_retry_url(parent_id), json={})
+    response = api_as("viewer").post(_retry_url(parent_id), json={"new_batch_key": "retry-test"})
     assert response.status_code == 403, response.text
 
 
@@ -436,7 +436,7 @@ def test_retry_refuses_the_parent_batch_key(api_as, make_order, seed_operation, 
 
     order_id = make_order()
     parent_key = "parent-original-key"
-    parent_id, parent_batch_id, _ = seed_operation(
+    parent_id, _, _ = seed_operation(
         items=[{"order_id": order_id, "outcome": "failed", "retryable": True}],
         batch_id=derive_batch_id(WORKSPACE, parent_key),
     )
@@ -478,7 +478,7 @@ def test_retry_keeps_the_parent_untouched(api_as, make_order, seed_operation, qu
         before_item.to_status,
     )
 
-    assert api_as("admin").post(_retry_url(parent_id), json={}).status_code == 200
+    assert api_as("admin").post(_retry_url(parent_id), json={"new_batch_key": "retry-test"}).status_code == 200
 
     after_op = query(select(BatchOperation).where(BatchOperation.id == parent_id))[0]
     assert (
@@ -594,3 +594,179 @@ def test_retry_aborts_when_the_item_cannot_be_recorded(
         )
     )
     assert child_items[0].outcome == "failed"
+
+
+# --------------------------------------------------------------------------- #
+# B3-B R1 — the retry request carries its own identity
+#
+# The server must never invent the key. If it did, a response lost in transit
+# would be resubmitted under a fresh identity and the same order would execute
+# twice; that is the one hole the review found in the first delivery.
+# --------------------------------------------------------------------------- #
+
+
+def test_retry_requires_a_batch_key(api_as, make_order, seed_operation, query):
+    """No key, no retry: nothing is created and nothing executes."""
+    order_id = make_order()
+    parent_id, _, _ = seed_operation(
+        items=[{"order_id": order_id, "outcome": "failed", "retryable": True}]
+    )
+
+    response = api_as("admin").post(_retry_url(parent_id), json={})
+    assert response.status_code == 422, response.text
+
+    assert query(select(Order).where(Order.id == order_id))[0].status == "created"
+    assert len(query(select(OrderStatusHistory))) == 0
+    assert len(query(select(BatchOperation))) == 1  # the parent only
+
+
+def test_retry_rejects_a_blank_batch_key(api_as, make_order, seed_operation, query):
+    order_id = make_order()
+    parent_id, _, _ = seed_operation(
+        items=[{"order_id": order_id, "outcome": "failed", "retryable": True}]
+    )
+
+    response = api_as("admin").post(
+        _retry_url(parent_id), json={"new_batch_key": ""}
+    )
+    assert response.status_code == 422, response.text
+    assert query(select(Order).where(Order.id == order_id))[0].status == "created"
+
+
+def test_retry_same_key_same_subset_replays_the_same_operation(
+    api_as, make_order, seed_operation, query
+):
+    """The whole point of the required key: same request, same operation."""
+    first_order = make_order()
+    second_order = make_order()
+    parent_id, _, item_ids = seed_operation(
+        items=[
+            {"order_id": first_order, "outcome": "failed", "retryable": True},
+            {"order_id": second_order, "outcome": "failed", "retryable": True},
+        ]
+    )
+    body = {"new_batch_key": "retry-stable", "item_ids": [str(item_ids[0])]}
+
+    first = api_as("admin").post(_retry_url(parent_id), json=body)
+    second = api_as("admin").post(_retry_url(parent_id), json=body)
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert second.json()["operation_id"] == first.json()["operation_id"]
+    assert second.json()["items"][0]["replayed"] is True
+    # parent + one child, and one audit row for the one order that ran.
+    assert len(query(select(BatchOperation))) == 2
+    assert len(query(select(OrderStatusHistory))) == 1
+
+
+def test_retry_same_key_different_subset_conflicts(
+    api_as, make_order, seed_operation, query
+):
+    """Same key, different content is a conflict, not a silent replay."""
+    first_order = make_order()
+    second_order = make_order()
+    parent_id, _, item_ids = seed_operation(
+        items=[
+            {"order_id": first_order, "outcome": "failed", "retryable": True},
+            {"order_id": second_order, "outcome": "failed", "retryable": True},
+        ]
+    )
+
+    first = api_as("admin").post(
+        _retry_url(parent_id),
+        json={"new_batch_key": "retry-shift", "item_ids": [str(item_ids[0])]},
+    )
+    assert first.status_code == 200, first.text
+
+    second = api_as("admin").post(
+        _retry_url(parent_id),
+        json={"new_batch_key": "retry-shift", "item_ids": [str(item_ids[1])]},
+    )
+    assert second.status_code == 409, second.text
+    assert (
+        second.json()["detail"]["code"]
+        == "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"
+    )
+
+    # The refused request executed nothing: the second order never moved.
+    assert query(select(Order).where(Order.id == second_order))[0].status == "created"
+    assert len(query(select(OrderStatusHistory))) == 1
+    assert len(query(select(BatchOperation))) == 2
+
+
+def test_retry_survives_a_lost_response(api_as, make_order, seed_operation, query):
+    """A timeout followed by a resubmission must not run the order twice.
+
+    The first call is assumed to have succeeded while its response never reached
+    the client, so the client sends the identical request again. Because the key
+    is the caller's, the second call lands on the operation the first one
+    created instead of opening a new one.
+    """
+    order_id = make_order()
+    parent_id, _, _ = seed_operation(
+        items=[{"order_id": order_id, "outcome": "failed", "retryable": True}]
+    )
+    body = {"new_batch_key": "retry-lost-response"}
+
+    first = api_as("admin").post(_retry_url(parent_id), json=body)
+    assert first.status_code == 200, first.text
+    history_after_first = len(query(select(OrderStatusHistory)))
+    operations_after_first = len(query(select(BatchOperation)))
+
+    # The client "retries" because it never saw the first response.
+    second = api_as("admin").post(_retry_url(parent_id), json=body)
+    assert second.status_code == 200, second.text
+
+    assert second.json()["operation_id"] == first.json()["operation_id"]
+    assert second.json()["items"][0]["replayed"] is True
+    # No second transition, no second audit row, no second child operation.
+    assert len(query(select(OrderStatusHistory))) == history_after_first == 1
+    assert len(query(select(BatchOperation))) == operations_after_first == 2
+    assert query(select(Order).where(Order.id == order_id))[0].status == "confirmed"
+
+
+def test_retry_replay_leaves_the_parent_untouched(
+    api_as, make_order, seed_operation, query
+):
+    """Replaying a retry rewrites neither the parent nor its items."""
+    order_id = make_order()
+    parent_id, _, item_ids = seed_operation(
+        items=[{"order_id": order_id, "outcome": "failed", "retryable": True}]
+    )
+    body = {"new_batch_key": "retry-parent-safe"}
+
+    assert api_as("admin").post(_retry_url(parent_id), json=body).status_code == 200
+
+    parent_before = query(
+        select(BatchOperation).where(BatchOperation.id == parent_id)
+    )[0]
+    item_before = query(
+        select(BatchOperationItem).where(BatchOperationItem.id == item_ids[0])
+    )[0]
+    snapshot = (
+        parent_before.status,
+        parent_before.processed,
+        parent_before.succeeded,
+        parent_before.failed,
+        item_before.outcome,
+        item_before.retryable,
+        item_before.history_id,
+    )
+
+    assert api_as("admin").post(_retry_url(parent_id), json=body).status_code == 200
+
+    parent_after = query(
+        select(BatchOperation).where(BatchOperation.id == parent_id)
+    )[0]
+    item_after = query(
+        select(BatchOperationItem).where(BatchOperationItem.id == item_ids[0])
+    )[0]
+    assert (
+        parent_after.status,
+        parent_after.processed,
+        parent_after.succeeded,
+        parent_after.failed,
+        item_after.outcome,
+        item_after.retryable,
+        item_after.history_id,
+    ) == snapshot

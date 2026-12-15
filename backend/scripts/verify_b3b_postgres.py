@@ -173,6 +173,21 @@ async def main() -> int:
             channel="api",
         )
 
+        # --- 0. the request model demands a key --------------------------- #
+        #
+        # The API-layer 422 is covered by pytest; this records the same fact on
+        # the evidence run so the required-key contract is visible next to the
+        # database proof.
+        from pydantic import ValidationError
+
+        from app.schemas.oms import BatchRetryIn
+
+        try:
+            BatchRetryIn.model_validate({})
+            failures.append("BatchRetryIn accepted a request without new_batch_key")
+        except ValidationError:
+            print("[verify] retry without new_batch_key refused = ok")
+
         # --- 1. produce a real failed + retryable item -------------------- #
         #
         # A business failure is not retryable by design, so the only real path to
@@ -302,7 +317,53 @@ async def main() -> int:
         check(target_status == "confirmed", f"order still {target_status}")
         check(len(history_rows) == 1, f"history rows={len(history_rows)}")
 
-        # --- 3. the parent is untouched ----------------------------------- #
+        # --- 3. the same key replays with no repeated side effects -------- #
+        #
+        # This is the case the review found missing: a response lost in transit
+        # must not let the same order run twice. The caller's key is what makes
+        # the second call land on the existing child operation.
+        operations_before = len(await _fetch_all(factory, select(BatchOperation)))
+        history_before = len(await _fetch_all(factory, select(OrderStatusHistory)))
+        replay = await order_batch_service.transition_batch(
+            factory,
+            principal=principal,
+            items=[
+                order_batch_service.BatchItemRequest(order_id=i.order_id)
+                for i in selection.retryable
+            ],
+            dimension=parent_snapshot.dimension,
+            target_status=parent_snapshot.target_status,
+            expected_current_status=parent_snapshot.expected_current_status,
+            reason=None,
+            batch_key=new_key,
+            trace_id="b3b-retry-replay",
+            parent_operation_id=parent_result.operation_id,
+        )
+        operations_after = len(await _fetch_all(factory, select(BatchOperation)))
+        history_after = len(await _fetch_all(factory, select(OrderStatusHistory)))
+        replayed_flag = replay.items[0].replayed if replay.items else None
+        print(
+            f"[verify] replay operation={str(replay.operation_id)[:8]} "
+            f"same={replay.operation_id == retry_result.operation_id} "
+            f"replayed={replayed_flag} "
+            f"operations {operations_before}->{operations_after} "
+            f"history {history_before}->{history_after}"
+        )
+        check(
+            replay.operation_id == retry_result.operation_id,
+            "the replay created a different operation",
+        )
+        check(replayed_flag is True, "the replay did not report a replay")
+        check(
+            operations_after == operations_before,
+            "the replay created another operation",
+        )
+        check(
+            history_after == history_before,
+            "the replay wrote another history row",
+        )
+
+        # --- 4. the parent is untouched ----------------------------------- #
         parent_after = await _fetch_one(
             factory,
             select(BatchOperation).where(BatchOperation.id == parent_result.operation_id),
@@ -334,7 +395,7 @@ async def main() -> int:
             "the parent item was rewritten",
         )
 
-        # --- 4. an uncertain outcome cannot be retried -------------------- #
+        # --- 5. an uncertain outcome cannot be retried -------------------- #
         uncertain_order = await _seed(factory)
         uncertain_parent_id = uuid4()
         async with factory() as session:
