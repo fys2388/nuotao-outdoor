@@ -32,6 +32,11 @@ from app.models.order import Order
 from app.schemas.oms import (
     AllowedTransitionsOut,
     BatchIdempotencyOut,
+    BatchOperationChildOut,
+    BatchOperationItemListOut,
+    BatchOperationItemOut,
+    BatchOperationListOut,
+    BatchOperationOut,
     BatchStatusIn,
     BatchStatusItemOut,
     BatchStatusOut,
@@ -44,7 +49,12 @@ from app.schemas.oms import (
     UnifiedOrderOut,
 )
 from app.schemas.user import UserResponse
-from app.services import oms_service, order_batch_service, order_status_service
+from app.services import (
+    batch_operation_service,
+    oms_service,
+    order_batch_service,
+    order_status_service,
+)
 
 router = APIRouter(prefix="/oms", tags=["oms 统一订单只读视图"])
 
@@ -563,4 +573,217 @@ async def export_unified_orders(
         _stream_bytes(payload),
         media_type="text/csv; charset=utf-8",
         headers=headers,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1-B3-A: batch operation queries
+# --------------------------------------------------------------------------- #
+
+
+def _operation_out(
+    operation, children, retryable_count
+) -> BatchOperationOut:
+    """Serialise one operation plus its bounded retry chain."""
+    return BatchOperationOut(
+        operation_id=operation.id,
+        batch_id=operation.batch_id,
+        operation_type=operation.operation_type,
+        dimension=operation.dimension,
+        target_status=operation.target_status,
+        expected_current_status=operation.expected_current_status,
+        status=operation.status,
+        total=operation.total,
+        processed=operation.processed,
+        succeeded=operation.succeeded,
+        failed=operation.failed,
+        uncertain=operation.uncertain,
+        skipped=operation.skipped,
+        not_executed=operation.not_executed,
+        abort_reason=operation.abort_reason,
+        actor_id=operation.actor_id,
+        actor_type=operation.actor_type,
+        source=operation.source,
+        parent_operation_id=operation.parent_operation_id,
+        trace_id=operation.trace_id,
+        created_at=operation.created_at,
+        completed_at=operation.completed_at,
+        children=[
+            BatchOperationChildOut(
+                operation_id=child.id,
+                status=child.status,
+                created_at=child.created_at,
+            )
+            for child in children
+        ],
+        retryable_count=retryable_count,
+    )
+
+
+def _item_out(item) -> BatchOperationItemOut:
+    return BatchOperationItemOut(
+        item_id=item.id,
+        order_id=item.order_id,
+        outcome=item.outcome,
+        error_code=item.error_code,
+        http_status=item.http_status,
+        detail=item.detail,
+        retryable=item.retryable,
+        from_status=item.from_status,
+        to_status=item.to_status,
+        history_id=item.history_id,
+        replayed=item.replayed,
+        created_at=item.created_at,
+        updated_at=item.updated_at,
+    )
+
+
+@router.get(
+    "/batch-operations",
+    response_model=BatchOperationListOut,
+    summary="List batch operations",
+)
+async def list_batch_operations(
+    session: DbSession,
+    principal: CurrentPrincipal,
+    status_filter: Annotated[
+        Literal["running", "completed", "aborted"] | None,
+        Query(alias="status"),
+    ] = None,
+    operation_type: Annotated[str | None, Query(max_length=32)] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> BatchOperationListOut:
+    """Page through this workspace's batch operations, newest first.
+
+    Ordering is ``(created_at desc, id desc)`` so paging is stable even when two
+    operations share a timestamp.
+    """
+    principal.require("oms.order.batch.status")
+
+    rows, total = await batch_operation_service.list_operations(
+        session,
+        workspace_id=principal.workspace_id,
+        status=status_filter,
+        operation_type=operation_type,
+        page=page,
+        page_size=page_size,
+    )
+
+    items = []
+    for row in rows:
+        children = await batch_operation_service.list_children(
+            session,
+            workspace_id=principal.workspace_id,
+            operation_id=row.id,
+        )
+        retryable = await batch_operation_service.count_retryable(
+            session,
+            workspace_id=principal.workspace_id,
+            operation_id=row.id,
+        )
+        items.append(_operation_out(row, children, retryable))
+
+    return BatchOperationListOut(
+        total=total, page=page, page_size=page_size, items=items
+    )
+
+
+@router.get(
+    "/batch-operations/{operation_id}",
+    response_model=BatchOperationOut,
+    summary="Get one batch operation",
+)
+async def get_batch_operation(
+    operation_id: UUID,
+    session: DbSession,
+    principal: CurrentPrincipal,
+) -> BatchOperationOut:
+    """Fetch one operation with its bounded retry chain.
+
+    An operation in another workspace is indistinguishable from a missing one.
+    """
+    principal.require("oms.order.batch.status")
+
+    operation = await batch_operation_service.get_operation(
+        session,
+        workspace_id=principal.workspace_id,
+        operation_id=operation_id,
+    )
+    if operation is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="batch operation not found",
+        )
+
+    children = await batch_operation_service.list_children(
+        session,
+        workspace_id=principal.workspace_id,
+        operation_id=operation.id,
+    )
+    retryable = await batch_operation_service.count_retryable(
+        session,
+        workspace_id=principal.workspace_id,
+        operation_id=operation.id,
+    )
+    return _operation_out(operation, children, retryable)
+
+
+@router.get(
+    "/batch-operations/{operation_id}/items",
+    response_model=BatchOperationItemListOut,
+    summary="List per-order results of a batch operation",
+)
+async def list_batch_operation_items(
+    operation_id: UUID,
+    session: DbSession,
+    principal: CurrentPrincipal,
+    outcome: Annotated[
+        Literal[
+            "pending",
+            "succeeded",
+            "failed",
+            "uncertain",
+            "skipped",
+            "not_executed",
+        ]
+        | None,
+        Query(),
+    ] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> BatchOperationItemListOut:
+    """Page through the per-order outcomes, optionally filtered by outcome.
+
+    The parent is resolved first inside the workspace, so an unknown or foreign
+    operation id returns 404 instead of an empty page.
+    """
+    principal.require("oms.order.batch.status")
+
+    operation = await batch_operation_service.get_operation(
+        session,
+        workspace_id=principal.workspace_id,
+        operation_id=operation_id,
+    )
+    if operation is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="batch operation not found",
+        )
+
+    rows, total = await batch_operation_service.list_items(
+        session,
+        workspace_id=principal.workspace_id,
+        operation_id=operation.id,
+        outcome=outcome,
+        page=page,
+        page_size=page_size,
+    )
+
+    return BatchOperationItemListOut(
+        operation_id=operation.id,
+        total=total,
+        page=page,
+        page_size=page_size,
+        items=[_item_out(row) for row in rows],
     )

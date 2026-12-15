@@ -259,3 +259,162 @@ async def close_operation(
             await session.commit()
     except Exception:
         logger.error("failed to close batch operation %s", operation_id, exc_info=True)
+
+
+# --------------------------------------------------------------------------- #
+# B3-A queries
+#
+# Every statement carries the workspace predicate, so an operation id guessed
+# from another tenant returns nothing rather than data.
+# --------------------------------------------------------------------------- #
+
+#: Children are a retry chain, not a tree: cap it so a long retry history
+#: cannot make one request unbounded.
+MAX_CHILDREN = 20
+
+
+async def list_operations(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    status: str | None,
+    operation_type: str | None,
+    page: int,
+    page_size: int,
+) -> tuple[list[BatchOperation], int]:
+    """Return one page of operations plus the total count."""
+    from sqlalchemy import func
+
+    conditions = [BatchOperation.workspace_id == workspace_id]
+    if status:
+        conditions.append(BatchOperation.status == status)
+    if operation_type:
+        conditions.append(BatchOperation.operation_type == operation_type)
+
+    total = (
+        await session.execute(
+            select(func.count()).select_from(BatchOperation).where(*conditions)
+        )
+    ).scalar_one()
+
+    rows = (
+        await session.execute(
+            select(BatchOperation)
+            .where(*conditions)
+            # Stable ordering: newest first, id as the tie breaker so paging
+            # never repeats or skips a row when timestamps collide.
+            .order_by(BatchOperation.created_at.desc(), BatchOperation.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).scalars().all()
+
+    return list(rows), total
+
+
+async def get_operation(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    operation_id: UUID,
+) -> BatchOperation | None:
+    """Fetch one operation inside the caller's workspace."""
+    return (
+        await session.execute(
+            select(BatchOperation).where(
+                BatchOperation.workspace_id == workspace_id,
+                BatchOperation.id == operation_id,
+            )
+        )
+    ).scalars().first()
+
+
+async def list_children(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    operation_id: UUID,
+) -> list[BatchOperation]:
+    """Retries of one operation, newest first and capped."""
+    return list(
+        (
+            await session.execute(
+                select(BatchOperation)
+                .where(
+                    BatchOperation.workspace_id == workspace_id,
+                    BatchOperation.parent_operation_id == operation_id,
+                )
+                .order_by(
+                    BatchOperation.created_at.desc(), BatchOperation.id.desc()
+                )
+                .limit(MAX_CHILDREN)
+            )
+        ).scalars().all()
+    )
+
+
+async def count_retryable(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    operation_id: UUID,
+) -> int:
+    """How many items a retry could pick up.
+
+    ``uncertain`` is excluded on purpose: an unknown commit outcome must be
+    verified before it can be retried, so it is not counted as available.
+    """
+    from sqlalchemy import func
+
+    return (
+        await session.execute(
+            select(func.count())
+            .select_from(BatchOperationItem)
+            .where(
+                BatchOperationItem.workspace_id == workspace_id,
+                BatchOperationItem.operation_id == operation_id,
+                BatchOperationItem.outcome == "failed",
+                BatchOperationItem.retryable.is_(True),
+            )
+        )
+    ).scalar_one()
+
+
+async def list_items(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    operation_id: UUID,
+    outcome: str | None,
+    page: int,
+    page_size: int,
+) -> tuple[list[BatchOperationItem], int]:
+    """Return one page of per-order results plus the total count."""
+    from sqlalchemy import func
+
+    conditions = [
+        BatchOperationItem.workspace_id == workspace_id,
+        BatchOperationItem.operation_id == operation_id,
+    ]
+    if outcome:
+        conditions.append(BatchOperationItem.outcome == outcome)
+
+    total = (
+        await session.execute(
+            select(func.count()).select_from(BatchOperationItem).where(*conditions)
+        )
+    ).scalar_one()
+
+    rows = (
+        await session.execute(
+            select(BatchOperationItem)
+            .where(*conditions)
+            .order_by(
+                BatchOperationItem.created_at.asc(), BatchOperationItem.id.asc()
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).scalars().all()
+
+    return list(rows), total

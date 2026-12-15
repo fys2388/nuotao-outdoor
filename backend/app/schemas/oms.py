@@ -321,3 +321,102 @@ class BatchStatusOut(BaseModel):
     items: list[BatchStatusItemOut]
     idempotency: BatchIdempotencyOut
     warnings: list[str] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1-B3-A: batch operation queries
+# --------------------------------------------------------------------------- #
+
+BatchOperationStatusLiteral = Literal["running", "completed", "aborted"]
+BatchOperationItemOutcomeLiteral = Literal[
+    "pending", "succeeded", "failed", "uncertain", "skipped", "not_executed"
+]
+
+
+class BatchOperationChildOut(BaseModel):
+    """One retry that points back at this operation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: UUID
+    status: BatchOperationStatusLiteral
+    created_at: datetime
+
+
+class BatchOperationOut(BaseModel):
+    """Batch operation summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: UUID
+    batch_id: str
+    operation_type: str
+    dimension: str
+    target_status: str
+    expected_current_status: str | None = None
+    status: BatchOperationStatusLiteral
+    total: int
+    processed: int
+    succeeded: int
+    failed: int
+    uncertain: int
+    skipped: int
+    not_executed: int
+    abort_reason: str | None = None
+    actor_id: str
+    actor_type: str
+    source: str
+    parent_operation_id: UUID | None = None
+    trace_id: str | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+    #: Retries of this operation, newest first and capped by the service.
+    children: list[BatchOperationChildOut] = Field(default_factory=list)
+    retryable_count: int = 0
+
+
+class BatchOperationListOut(BaseModel):
+    """Paginated list of batch operations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total: int
+    page: int
+    page_size: int
+    items: list[BatchOperationOut]
+
+
+class BatchOperationItemOut(BaseModel):
+    """One per-order outcome inside a batch operation.
+
+    ``detail`` is a redacted, bounded summary produced by the service; it never
+    carries raw exception text, payloads or customer data.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: UUID
+    order_id: UUID
+    outcome: BatchOperationItemOutcomeLiteral
+    error_code: str | None = None
+    http_status: int | None = None
+    detail: str | None = None
+    retryable: bool = False
+    from_status: str | None = None
+    to_status: str | None = None
+    history_id: UUID | None = None
+    replayed: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+
+class BatchOperationItemListOut(BaseModel):
+    """Paginated per-order results."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: UUID
+    total: int
+    page: int
+    page_size: int
+    items: list[BatchOperationItemOut]
