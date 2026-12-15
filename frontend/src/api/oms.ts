@@ -161,11 +161,12 @@ export async function downloadOmsOrdersCsv(
     const payload = contentType.includes('application/json')
       ? await response.json().catch(() => null)
       : await response.text().catch(() => '')
-    const detail =
-      (payload && typeof payload === 'object' && 'detail' in payload
-        ? String((payload as { detail: unknown }).detail)
-        : '') || `导出失败（HTTP ${response.status}）`
-    throw new ApiError(detail, response.status, payload, undefined)
+    throw new ApiError(
+      messageFromPayload(payload, response.status),
+      response.status,
+      payload,
+      undefined,
+    )
   }
 
   const blob = await response.blob()

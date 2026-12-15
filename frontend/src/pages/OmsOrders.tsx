@@ -30,6 +30,7 @@ import { useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import {
   MAX_BATCH_ITEMS,
+  batchErrorCode,
   downloadOmsOrdersCsv,
   formatMoney,
   listOmsOrders,
@@ -221,12 +222,22 @@ export default function OmsOrdersPage() {
       }
     } catch (err) {
       if (err instanceof ApiError) {
+        // The backend answers with a structured detail object; showing the raw
+        // value turned into `[object Object]`, so the readable message from
+        // ApiError is appended instead. The status-specific wording stays.
+        const code = batchErrorCode(err)
+        const suffix =
+          err.message && err.message !== `导出失败（HTTP ${err.status}）`
+            ? `（${err.message}）`
+            : ''
         if (err.status === 400) {
-          message.error(`导出超出上限：${err.message}`)
+          message.error(`导出超出上限${suffix}`)
         } else if (err.status === 403) {
-          message.error('无权导出（需要 operator 角色或对应 Workspace 权限）')
+          message.error(`无权导出（需要 operator 角色或对应 Workspace 权限）${suffix}`)
         } else if (err.status === 503) {
-          message.error('两个订单来源均不可用，暂时无法导出')
+          message.error(`两个订单来源均不可用，暂时无法导出${suffix}`)
+        } else if (code) {
+          message.error(`${code}：${err.message}`)
         } else {
           message.error(err.message)
         }
