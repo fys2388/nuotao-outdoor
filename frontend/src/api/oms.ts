@@ -175,3 +175,327 @@ export async function downloadOmsOrdersCsv(
     filename: 'oms-orders.csv',
   }
 }
+
+// --------------------------------------------------------------------------- //
+// Phase 1-B3-D: batch status operations
+//
+// The backend owns idempotency: `Idempotency-Key` seeds a deterministic batch id
+// and the per-order keys, and reusing one key with different content is a 409.
+// The client therefore never invents a key per attempt — see useBatchKey, which
+// keeps one key per logical request and hands it back on a retry.
+// --------------------------------------------------------------------------- //
+
+/** Hard cap enforced by the backend; the selection UI must not exceed it. */
+export const MAX_BATCH_ITEMS = 100
+
+export type BatchDimension = 'order' | 'payment' | 'fulfillment'
+
+/** Per-item outcome as reported by the backend. */
+export type BatchItemOutcome = 'success' | 'failed' | 'uncertain' | 'skipped'
+
+export interface BatchItemResult {
+  order_id: string
+  outcome: BatchItemOutcome
+  from_status: string | null
+  to_status: string | null
+  history_id: string | null
+  replayed: boolean
+  error_code: string | null
+  http_status: number | null
+  detail: string | null
+  retryable: boolean
+}
+
+export interface BatchIdempotency {
+  per_item: boolean
+  batch_response_cache: boolean
+  retry_safe: boolean
+  batch_id_stable: boolean
+  note?: string
+}
+
+export interface BatchStatusOut {
+  batch_id: string
+  batch_key: string | null
+  batch_id_stable: boolean
+  retry_safe: boolean
+  total: number
+  processed: number
+  succeeded: number
+  failed: number
+  uncertain: number
+  skipped: number
+  aborted: boolean
+  abort_reason: string | null
+  items: BatchItemResult[]
+  idempotency: BatchIdempotency
+  warnings: string[]
+}
+
+export interface BatchStatusItemIn {
+  order_id: string
+  idempotency_key?: string
+}
+
+export interface BatchStatusIn {
+  items: BatchStatusItemIn[]
+  dimension: BatchDimension
+  target_status: string
+  expected_current_status?: string | null
+  reason?: string | null
+  metadata?: Record<string, string | number | boolean | null> | null
+}
+
+/**
+ * Apply one transition to many orders.
+ *
+ * ``idempotencyKey`` is required on purpose. The backend derives the audit
+ * ``batch_id`` from it, so a missing key would let a lost response turn into a
+ * second execution; the caller must supply the key it kept for this request.
+ */
+export async function batchTransitionOrders(
+  payload: BatchStatusIn,
+  idempotencyKey: string,
+): Promise<BatchStatusOut> {
+  return request<BatchStatusOut>('/oms/orders/batch/status', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': idempotencyKey,
+    },
+    body: JSON.stringify(payload),
+  })
+}
+
+//: Error codes the batch endpoints return inside ``detail.code``.
+export const BATCH_ERROR_CODES = {
+  idempotencyKeyReused: 'IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST',
+  invalidBatchKey: 'INVALID_BATCH_KEY',
+  nothingToRetry: 'NOTHING_TO_RETRY',
+  itemNotInOperation: 'ITEM_NOT_IN_OPERATION',
+  itemNotRetryable: 'ITEM_NOT_RETRYABLE',
+  retryRequiresNewBatchKey: 'RETRY_REQUIRES_NEW_BATCH_KEY',
+  operationNotCompleted: 'OPERATION_NOT_COMPLETED',
+  exportLimitExceeded: 'EXPORT_LIMIT_EXCEEDED',
+} as const
+
+/**
+ * Read ``detail.code`` from a batch error.
+ *
+ * The endpoints answer with a structured detail object, but a FastAPI
+ * validation error puts a list there instead, so the shape is checked rather
+ * than assumed. Returns ``null`` when no code is present.
+ */
+export function batchErrorCode(error: unknown): string | null {
+  if (!(error instanceof ApiError)) {
+    return null
+  }
+  const detail = (error as ApiError & { detail?: unknown }).detail
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    const code = (detail as { code?: unknown }).code
+    if (typeof code === 'string') {
+      return code
+    }
+  }
+  return null
+}
+
+// --------------------------------------------------------------------------- //
+// Phase 1-B3-A / B3-B: batch operation records
+// --------------------------------------------------------------------------- //
+
+export type BatchOperationStatus = 'running' | 'completed' | 'aborted'
+
+/** Every outcome a stored item can hold, including the in-flight state. */
+export type BatchOperationItemOutcome =
+  | 'pending'
+  | 'succeeded'
+  | 'failed'
+  | 'uncertain'
+  | 'skipped'
+  | 'not_executed'
+
+export interface BatchOperationChild {
+  operation_id: string
+  status: BatchOperationStatus
+  created_at: string
+}
+
+export interface BatchOperation {
+  operation_id: string
+  batch_id: string
+  operation_type: string
+  dimension: string
+  target_status: string
+  expected_current_status: string | null
+  status: BatchOperationStatus
+  total: number
+  processed: number
+  succeeded: number
+  failed: number
+  uncertain: number
+  skipped: number
+  not_executed: number
+  abort_reason: string | null
+  actor_id: string
+  actor_type: string
+  source: string
+  parent_operation_id: string | null
+  trace_id: string | null
+  created_at: string
+  completed_at: string | null
+  children: BatchOperationChild[]
+  retryable_count: number
+}
+
+export interface BatchOperationList {
+  total: number
+  page: number
+  page_size: number
+  items: BatchOperation[]
+}
+
+export interface BatchOperationItem {
+  item_id: string
+  order_id: string
+  outcome: BatchOperationItemOutcome
+  error_code: string | null
+  http_status: number | null
+  detail: string | null
+  retryable: boolean
+  from_status: string | null
+  to_status: string | null
+  history_id: string | null
+  replayed: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface BatchOperationItemList {
+  operation_id: string
+  total: number
+  page: number
+  page_size: number
+  items: BatchOperationItem[]
+}
+
+export interface BatchOperationListParams {
+  status?: BatchOperationStatus
+  operation_type?: string
+  page?: number
+  page_size?: number
+}
+
+export interface BatchOperationItemParams {
+  outcome?: BatchOperationItemOutcome
+  page?: number
+  page_size?: number
+}
+
+function toQueryString(params: object): string {
+  const query = new URLSearchParams()
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== '') {
+      query.set(key, String(value))
+    }
+  })
+  const qs = query.toString()
+  return qs ? `?${qs}` : ''
+}
+
+export async function listBatchOperations(
+  params: BatchOperationListParams = {},
+): Promise<BatchOperationList> {
+  return request<BatchOperationList>(`/oms/batch-operations${toQueryString(params)}`)
+}
+
+export async function getBatchOperation(operationId: string): Promise<BatchOperation> {
+  return request<BatchOperation>(`/oms/batch-operations/${operationId}`)
+}
+
+export async function listBatchOperationItems(
+  operationId: string,
+  params: BatchOperationItemParams = {},
+): Promise<BatchOperationItemList> {
+  return request<BatchOperationItemList>(
+    `/oms/batch-operations/${operationId}/items${toQueryString(params)}`,
+  )
+}
+
+export interface BatchRetryIn {
+  /** Required: the backend never generates a key, so a lost response replays. */
+  new_batch_key: string
+  item_ids?: string[]
+}
+
+/** A retry result: a batch response plus the chain it belongs to. */
+export interface BatchRetryOut extends BatchStatusOut {
+  operation_id: string | null
+  parent_operation_id: string
+  retried_from: string
+  new_batch_key: string
+}
+
+export async function retryFailedItems(
+  operationId: string,
+  payload: BatchRetryIn,
+): Promise<BatchRetryOut> {
+  return request<BatchRetryOut>(
+    `/oms/batch-operations/${operationId}/retry-failed`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export interface BatchCsvResult {
+  blob: Blob
+  filename: string
+}
+
+function filenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) {
+    return fallback
+  }
+  const match = /filename="?([^";]+)"?/i.exec(header)
+  return match ? match[1] : fallback
+}
+
+/**
+ * Download one operation's items as CSV.
+ *
+ * 409 (operation still running), 413 (over the 10,000 row ceiling), 403 (either
+ * permission missing) and 404 (unknown or foreign operation) surface as
+ * ApiError so the caller can show the reason instead of a generic failure.
+ */
+export async function downloadBatchOperationCsv(
+  operationId: string,
+): Promise<BatchCsvResult> {
+  const token = getAccessToken()
+  const response = await fetch(
+    `${API_BASE}/oms/batch-operations/${operationId}/items/export`,
+    { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+  )
+
+  if (!response.ok) {
+    const contentType = response.headers.get('content-type') || ''
+    const payload = contentType.includes('application/json')
+      ? await response.json().catch(() => null)
+      : await response.text().catch(() => '')
+    const detail =
+      (payload && typeof payload === 'object' && 'detail' in payload
+        ? String((payload as { detail: unknown }).detail)
+        : '') || `导出失败（HTTP ${response.status}）`
+    throw new ApiError(detail, response.status, payload, undefined)
+  }
+
+  return {
+    blob: await response.blob(),
+    filename: filenameFromDisposition(
+      response.headers.get('content-disposition'),
+      `batch-operation-${operationId}.csv`,
+    ),
+  }
+}

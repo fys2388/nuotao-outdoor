@@ -28,6 +28,7 @@ import { DownloadOutlined, ReloadOutlined } from '@ant-design/icons'
 import dayjs, { type Dayjs } from 'dayjs'
 import { ApiError } from '../api/client'
 import {
+  MAX_BATCH_ITEMS,
   downloadOmsOrdersCsv,
   formatMoney,
   listOmsOrders,
@@ -36,6 +37,7 @@ import {
   type OmsOrderList,
   type OmsSourceType,
 } from '../api/oms'
+import BatchOperationPanel from '../components/oms/BatchOperationPanel'
 
 const { Title, Text } = Typography
 const { RangePicker } = DatePicker
@@ -116,6 +118,11 @@ export default function OmsOrdersPage() {
   const [disabled, setDisabled] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
+  // Selection is kept as a map keyed by the internal order id, so paging and
+  // filtering cannot silently change the set: the backend needs exactly the
+  // ids the operator picked (D-12).
+  const [selected, setSelected] = useState<Map<string, OmsOrder>>(new Map())
+  const [batchOpen, setBatchOpen] = useState(false)
 
   const params = useMemo<OmsListParams>(
     () => ({
@@ -156,11 +163,45 @@ export default function OmsOrdersPage() {
     void load()
   }, [load])
 
+  // Only B2C orders live in the `orders` table the batch endpoint writes to.
+  // A B2B row carries an id from `b2b_orders`, so selecting it would ask the
+  // backend to transition an order that is not there.
+  const isSelectable = useCallback((order: OmsOrder) => order.source_type === 'b2c_order', [])
+
+  const toggleMany = useCallback(
+    (records: OmsOrder[], checked: boolean) => {
+      setSelected((prev) => {
+        const next = new Map(prev)
+        let overflow = false
+        records.filter(isSelectable).forEach((order) => {
+          if (!checked) {
+            next.delete(order.source_id)
+            return
+          }
+          if (next.has(order.source_id)) {
+            return
+          }
+          if (next.size >= MAX_BATCH_ITEMS) {
+            overflow = true
+            return
+          }
+          next.set(order.source_id, order)
+        })
+        if (overflow) {
+          message.warning(`最多选择 ${MAX_BATCH_ITEMS} 笔订单，超出部分未加入`)
+        }
+        return next
+      })
+    },
+    [isSelectable],
+  )
+
+  const clearSelection = useCallback(() => setSelected(new Map()), [])
+
   const handleExport = useCallback(async () => {
     setExporting(true)
     try {
-      const { blob, partial } = await downloadOmsOrdersCsv({
-        status,
+      const { blob, partial } = await downloadOmsOrdersCsv({        status,
         payment_status: paymentStatus,
         date_from: params.date_from,
         date_to: params.date_to,
@@ -329,6 +370,17 @@ export default function OmsOrdersPage() {
               刷新
             </Button>
             <Button
+              disabled={selected.size === 0}
+              onClick={() => setBatchOpen(true)}
+            >
+              批量变更{selected.size > 0 ? `（${selected.size}）` : ''}
+            </Button>
+            {selected.size > 0 ? (
+              <Button type="link" onClick={clearSelection}>
+                清空选择
+              </Button>
+            ) : null}
+            <Button
               type="primary"
               icon={<DownloadOutlined />}
               loading={exporting}
@@ -358,6 +410,16 @@ export default function OmsOrdersPage() {
             columns={columns}
             dataSource={data?.items ?? []}
             scroll={{ x: 1200 }}
+            rowSelection={{
+              selectedRowKeys: Array.from(selected.keys()).map((id) => `b2c_order:${id}`),
+              getCheckboxProps: (record) => ({
+                disabled: !isSelectable(record),
+                title: isSelectable(record) ? undefined : 'B2B 订单不支持批量变更',
+              }),
+              onSelect: (record, checked) => toggleMany([record], checked),
+              onSelectAll: (checked, _rows, changeRows) =>
+                toggleMany(changeRows, checked),
+            }}
             pagination={{
               current: page,
               pageSize: PAGE_SIZE,
@@ -450,6 +512,15 @@ export default function OmsOrdersPage() {
           </Space>
         ) : null}
       </Modal>
+      <BatchOperationPanel
+        open={batchOpen}
+        orders={Array.from(selected.values())}
+        onClose={() => setBatchOpen(false)}
+        onFinished={() => {
+          clearSelection()
+          void load()
+        }}
+      />
     </Card>
   )
 }
