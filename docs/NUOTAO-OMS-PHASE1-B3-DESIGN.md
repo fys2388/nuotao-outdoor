@@ -355,40 +355,93 @@ X-Content-Type-Options: nosniff
 
 ## 三、管理后台交互方案
 
+> **状态**：B3-D 为 **NOT AUTHORIZED**。本章是实现前的设计基线，
+> 已按 B3-B / B3-C 的裁定同步（`sessionStorage`、`uncertain` 不可重提、
+> `new_batch_key` 必填）。**未经授权不得开始编码。**
+
 ### 3.1 批量选择订单
 
 - 订单列表页增加复选框 + "批量操作"按钮
 - 选中后弹出操作面板：选择目标状态、填写 reason
 - 前端校验：同一批次的订单必须同状态（否则提示分批）
-- 上限 100 笔（与后端一致）
+- 上限 100 笔（与后端 `MAX_BATCH_ITEMS` 一致）
 
-### 3.2 操作确认
+### 3.2 操作确认与客户端 key
 
 - 显示：`N 笔订单` / `目标状态` / `当前状态`
 - **必须**勾选"我确认这些订单都将变更为 X"
-- 生成客户端 `batch_key`（`crypto.randomUUID()`），写入 localStorage 以便重试
+- 生成客户端 `batch_key`（`crypto.randomUUID()`）
+
+**存储介质：`sessionStorage`（已裁定，不用 `localStorage`）**
+
+| 对比 | `sessionStorage` | `localStorage` |
+|---|---|---|
+| 页面刷新 | 保留 | 保留 |
+| 标签页关闭 | **清除** | 保留 |
+| 浏览器重启 | **不保留** | 通常保留 |
+| 跨会话残留风险 | 较低 | 较高 |
+| 误重放风险 | 较低 | 较高 |
+
+理由：批量操作依赖幂等 key，旧 key 意外参与新批次的代价远大于"换标签页要重新操作"。
+
+**key 生命周期规则（强制）**：
+
+1. 每次**新批次**生成**新的** `batch_key`；
+2. 同一批次**刷新页面**时恢复原 key（从 `sessionStorage` 读取）；
+3. 同一批次**网络重试**必须**复用**原 key；
+4. 新批次**不得复用**旧 key；
+5. 批次**完成或明确取消**后清理该 key；
+6. **关闭标签页不要求跨标签页恢复**批次。
+
+**不允许**：
+
+- 前端自行生成或修改服务端的 `request_fingerprint`；
+- 因为前端更换 key 而绕过服务端对 `uncertain` 的拒绝。
+
+**`sessionStorage` 不是安全边界**：真正的幂等性与防重复执行仍由后端保证。
 
 ### 3.3 执行进度与结果
 
 - 同步请求（B2 已是同步返回），前端显示 loading
 - 结果面板：`成功 N / 失败 M / 未确定 K / 跳过 S`
-- `aborted=true` 时高亮显示中止原因
+- `aborted=true` 时高亮显示中止原因（`INFRASTRUCTURE_ERROR` /
+  `COMMIT_OUTCOME_UNKNOWN` / `UNKNOWN_INTEGRITY_ERROR` / `UNEXPECTED_ERROR`）
 
 ### 3.4 成功 / 失败 / 未执行区分
 
-| 状态 | 展示 | 可操作 |
+| outcome | 展示 | 可重提 |
 |---|---|---|
-| `success` | 绿色 | — |
-| `failed` | 红色 + 错误码 | 重提 |
-| `uncertain` | 橙色 + "结果未知，请重试" | 重提 |
-| `skipped` | 灰色 + "批次内重复" | — |
-| **未执行**（`processed < total`） | 灰色 + "因批次中止未执行" | 重提 |
+| `succeeded` | 绿色 | **否** |
+| `failed` + `retryable=true` | 红色 + 错误码 | **是** |
+| `failed` + `retryable=false` | 红色 + 错误码 + "不可自动重试" | **否** |
+| `uncertain` | 橙色 + "结果未知，请先核实" | **否**（`retry_refusal()` 一律拒绝） |
+| `skipped` | 灰色 + "批次内重复" | **否** |
+| `not_executed` | 灰色 + "因批次中止未执行" | **否** |
+
+> `uncertain` 在 UI 上**不得**显示"重试"按钮。它与
+> `COMMIT_OUTCOME_UNKNOWN` / `ITEM_PERSISTENCE_UNKNOWN` 一样，必须先由人核实
+> 原操作未生效，换 key 或点第二次都不能绕过。
 
 ### 3.5 失败筛选与重提
 
-- 结果面板顶部："只看失败" / "只看可重试"
-- "重提失败项"按钮 → 生成新 `batch_key` → 调用 retry 端点
-- 重提后在原批次详情页显示 `children`
+- 结果面板顶部筛选：`只看失败` / `只看可重提`
+  （可重提 = `failed` 且 `retryable=true`，与服务端 `retry_refusal()` 一致）
+- "重提失败项"按钮：
+  - 生成**新的** `batch_key` 并写入 `sessionStorage`（同一批重提重试复用该 key）；
+  - 调用 `POST /batch-operations/{operation_id}/retry-failed`；
+  - **`new_batch_key` 是必填字段**（B3-B R1），前端不得留空依赖服务端生成；
+  - 可选指定 `item_ids` 子集；子集中含不可重提项时服务端返回 422
+    `ITEM_NOT_RETRYABLE`，前端应提示而**不得**自行缩小集合。
+- 重提后在原批次详情页显示 `children`（服务端上限 20）。
+
+### 3.6 导出入口
+
+- 批次详情页提供"导出 CSV"按钮，调用
+  `GET /batch-operations/{operation_id}/items/export`；
+- 仅在 `completed` / `aborted` 时启用；`running` 时禁用并提示；
+- 需 `oms.order.batch.status` + `oms.order.export` 双权限，缺一则隐藏入口
+  （服务端仍会 403，前端隐藏只是体验优化）；
+- 超过 10,000 行时服务端返回 413，前端提示"批次过大，无法导出"。
 
 ---
 
