@@ -19,7 +19,9 @@ def _clean_guard_env(monkeypatch):
         db_guard.ALLOW_SCHEMA_RESET,
         db_guard.EXPECTED_TEST_DATABASE,
         db_guard.TEST_DATABASE_HOST_ALLOWLIST,
+        db_guard.TEST_DATABASE_PORT_ALLOWLIST,
         db_guard.TEST_SCHEMA,
+        "DATABASE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("APP_ENV", "test")
@@ -82,6 +84,19 @@ def test_undeclared_host_is_refused(monkeypatch):
         db_guard.assert_host_allowed("postgresql+asyncpg://u:p@evil.example/oms_test")
 
 
+def test_undeclared_port_is_refused(monkeypatch):
+    """An allowlisted host is not proof that the port is disposable."""
+    _allow(monkeypatch, **{db_guard.TEST_DATABASE_PORT_ALLOWLIST: "5432"})
+    with pytest.raises(db_guard.UnsafeTestDatabaseError, match="PORT_ALLOWLIST"):
+        db_guard.assert_port_allowed("postgresql+asyncpg://u:p@127.0.0.1:6543/oms_test")
+
+
+def test_port_allowlist_must_contain_integers(monkeypatch):
+    _allow(monkeypatch, **{db_guard.TEST_DATABASE_PORT_ALLOWLIST: "5432,abc"})
+    with pytest.raises(db_guard.UnsafeTestDatabaseError, match="integers"):
+        db_guard.assert_port_allowed("postgresql+asyncpg://u:p@127.0.0.1:5432/oms_test")
+
+
 def test_system_schema_cannot_be_used_as_the_test_schema():
     for schema in ("public", "pg_catalog", "information_schema"):
         with pytest.raises(db_guard.UnsafeTestDatabaseError, match="disposable"):
@@ -100,6 +115,103 @@ def test_default_schema_is_dedicated(monkeypatch):
     )
     assert decision == db_guard.DEFAULT_TEST_SCHEMA
     assert decision != "public"
+
+
+# --------------------------------------------------------------------------- #
+# B3-A R2 — the migration must target the database the guard verified
+#
+# These run without a database: every check happens before Alembic connects,
+# which is exactly the property under test.
+# --------------------------------------------------------------------------- #
+
+_VERIFIED = "postgresql+asyncpg://u:p@127.0.0.1:5432/oms_test"
+
+
+def test_migration_target_accepts_the_same_dsn(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", _VERIFIED)
+    target = db_guard.assert_migration_target(_VERIFIED)
+    assert target.database == "oms_test"
+    assert target.host == "127.0.0.1"
+    assert target.port == 5432
+
+
+def test_migration_target_ignores_credentials_and_query(monkeypatch):
+    """A rotated password is not a different database."""
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://other:secret@127.0.0.1:5432/oms_test?ssl=true"
+    )
+    assert db_guard.assert_migration_target(_VERIFIED).database == "oms_test"
+
+
+def test_migration_target_refuses_another_database(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://u:p@127.0.0.1:5432/nuotao")
+    with pytest.raises(db_guard.UnsafeTestDatabaseError, match="database differ"):
+        db_guard.assert_migration_target(_VERIFIED)
+
+
+def test_migration_target_refuses_another_host(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://u:p@db.prod.example:5432/oms_test")
+    with pytest.raises(db_guard.UnsafeTestDatabaseError, match="host differ"):
+        db_guard.assert_migration_target(_VERIFIED)
+
+
+def test_migration_target_refuses_another_port(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://u:p@127.0.0.1:6543/oms_test")
+    with pytest.raises(db_guard.UnsafeTestDatabaseError, match="port differ"):
+        db_guard.assert_migration_target(_VERIFIED)
+
+
+def test_migration_target_refuses_an_undeclared_database(monkeypatch):
+    """EXPECTED_TEST_DATABASE still has to match the verified DSN."""
+    _allow(monkeypatch, **{db_guard.EXPECTED_TEST_DATABASE: "other_test"})
+    with pytest.raises(db_guard.UnsafeTestDatabaseError, match="does not match"):
+        db_guard.assert_expected_database(_VERIFIED)
+
+
+def test_unauthorised_guard_stops_before_alembic_starts(monkeypatch):
+    """No opt-in flag means no migration, not a migration with a warning."""
+    monkeypatch.setenv(db_guard.EXPECTED_TEST_DATABASE, "oms_test")
+    started = False
+
+    async def _attempt():
+        nonlocal started
+        async with db_guard.guarded_migration(object(), _VERIFIED):
+            started = True
+
+    import asyncio
+
+    with pytest.raises(db_guard.UnsafeTestDatabaseError, match="ALLOW_SCHEMA_RESET"):
+        asyncio.run(_attempt())
+    assert started is False
+
+
+def test_mismatched_database_stops_before_alembic_starts(monkeypatch):
+    _allow(monkeypatch)
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://u:p@127.0.0.1:5432/nuotao")
+    started = False
+
+    async def _attempt():
+        nonlocal started
+        async with db_guard.guarded_migration(object(), _VERIFIED):
+            started = True
+
+    import asyncio
+
+    with pytest.raises(db_guard.UnsafeTestDatabaseError, match="DATABASE_URL"):
+        asyncio.run(_attempt())
+    assert started is False
+
+
+def test_migration_attributes_carry_the_verified_dsn():
+    decision = db_guard.GuardDecision(
+        dsn=_VERIFIED,
+        database="oms_test",
+        schema="oms_test_schema",
+        host="127.0.0.1",
+        port=5432,
+    )
+    attributes = db_guard.migration_attributes(decision)
+    assert attributes[db_guard.GUARD_VERIFIED_DSN] == _VERIFIED
 
 
 # --------------------------------------------------------------------------- #

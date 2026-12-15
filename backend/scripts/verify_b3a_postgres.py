@@ -40,6 +40,7 @@ from sqlalchemy.ext.asyncio import (
 
 from alembic import command
 from app.core.database import Base
+from app.core.db_target import resolve_target
 from app.core.principal import principal_from_user
 from app.core.workspace import DEFAULT_WORKSPACE_ID
 from app.models.batch_operation import BatchOperation, BatchOperationItem
@@ -47,7 +48,7 @@ from app.models.operation_log import OperationLog
 from app.models.order import Order
 from app.models.order_status_history import OrderStatusHistory
 from app.models.outbox import OutboxEvent
-from app.services import order_batch_service
+from app.services import batch_operation_service, order_batch_service
 from tests import db_guard
 
 WORKSPACE = DEFAULT_WORKSPACE_ID
@@ -64,8 +65,17 @@ def _mask(dsn: str) -> str:
     return f"{user}:***@{tail}"
 
 
-def _alembic(dsn: str) -> Config:
-    config = Config(str(BACKEND / "alembic.ini"))
+def _alembic(dsn: str, *, attributes: dict | None = None) -> Config:
+    """Alembic config pinned to the DSN the guard verified.
+
+    ``alembic/env.py`` prefers ``attributes[GUARD_VERIFIED_DSN]`` over the
+    settings object, so the migration target is the verified database rather
+    than whatever ``DATABASE_URL`` happens to contain.
+    """
+    config = Config(
+        str(BACKEND / "alembic.ini"),
+        attributes=dict(attributes or {}),
+    )
     config.set_main_option("script_location", str(BACKEND / "alembic"))
     config.set_main_option("sqlalchemy.url", dsn.replace("+asyncpg", "+psycopg2"))
     return config
@@ -116,16 +126,28 @@ async def main() -> int:
             failures.append(message)
 
     # --- 1. guard refusal, then acceptance -------------------------------- #
+    #
+    # The operator's shell may already export the opt-in flag, so it is removed
+    # for this one check: the point is that an *unconfigured* run is refused,
+    # and inheriting the flag would make the check pass by accident.
+    saved_allow = os.environ.pop("ALLOW_SCHEMA_RESET", None)
     try:
         db_guard.assert_reset_allowed()
         failures.append("guard accepted a run without ALLOW_SCHEMA_RESET=1")
     except db_guard.UnsafeTestDatabaseError:
         print("[verify] guard refused unconfigured reset  = ok")
+    finally:
+        if saved_allow is not None:
+            os.environ["ALLOW_SCHEMA_RESET"] = saved_allow
 
     os.environ["ALLOW_SCHEMA_RESET"] = "1"
     expected = db_guard._database_from_dsn(dsn)
     os.environ["EXPECTED_TEST_DATABASE"] = expected
     os.environ.setdefault("APP_ENV", "test")
+    # R2: the migration must target the database the guard verified, so make
+    # both variables agree before anything runs. A mismatch is refused by
+    # db_guard.assert_migration_target below, not papered over here.
+    os.environ["DATABASE_URL"] = dsn
 
     engine = create_async_engine(dsn)
     try:
@@ -140,7 +162,16 @@ async def main() -> int:
             return 3
 
         # --- 2. migration 0099 -------------------------------------------- #
-        config = _alembic(dsn)
+        # Verify first: guarded_migration raises before the caller can reach
+        # command.upgrade, so an unverified target never migrates anything.
+        async with db_guard.guarded_migration(engine, dsn) as decision:
+            config = _alembic(
+                decision.dsn, attributes=db_guard.migration_attributes(decision)
+            )
+        print(
+            f"[verify] migration target = {decision.target.describe()}"
+            f" schema={decision.schema}"
+        )
         # alembic env.py drives asyncio itself, so it must not run inside this
         # loop. Start from whatever state the database happens to be in; the
         # downgrade round trip is checked further down.
@@ -277,7 +308,161 @@ async def main() -> int:
                 f"log={len(logs)} outbox={len(events)}"
             )
 
-        # --- 5. downgrade / upgrade round trip ---------------------------- #
+        # --- 5. B3-A R1: a reused batch id is refused as a whole ----------- #
+        #
+        # The review's example: A and B already ran under key K; K comes back
+        # with A, B and C. C has no per-order idempotency record, so a per-item
+        # answer would execute it under a key that described different work.
+        r1_a = await _seed(factory)
+        r1_b = await _seed(factory)
+        r1_c = await _seed(factory)
+        r1_key = f"b3a-r1-{uuid4().hex[:12]}"
+        await order_batch_service.transition_batch(
+            factory,
+            principal=principal,
+            items=[
+                order_batch_service.BatchItemRequest(order_id=oid)
+                for oid in (r1_a, r1_b)
+            ],
+            dimension="order",
+            target_status="confirmed",
+            batch_key=r1_key,
+            trace_id="b3a-r1",
+        )
+        ops_before = len(await _fetch_all(factory, select(BatchOperation)))
+        history_before = len(await _fetch_all(factory, select(OrderStatusHistory)))
+        refused = False
+        try:
+            await order_batch_service.transition_batch(
+                factory,
+                principal=principal,
+                items=[
+                    order_batch_service.BatchItemRequest(order_id=oid)
+                    for oid in (r1_a, r1_b, r1_c)
+                ],
+                dimension="order",
+                target_status="confirmed",
+                batch_key=r1_key,
+                trace_id="b3a-r1",
+            )
+        except order_batch_service.BatchConflictError as exc:
+            refused = "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST" in str(exc)
+        ops_after = len(await _fetch_all(factory, select(BatchOperation)))
+        history_after = len(await _fetch_all(factory, select(OrderStatusHistory)))
+        r1_c_status = (
+            await _fetch_one(factory, select(Order).where(Order.id == r1_c))
+        ).status
+        print(
+            f"[verify] R1 reuse refused={refused} operations {ops_before}->{ops_after} "
+            f"history {history_before}->{history_after} new_order={r1_c_status}"
+        )
+        check(refused, "a reused batch id with new content was not refused")
+        check(ops_after == ops_before, "the refused request created an operation")
+        check(history_after == history_before, "the refused request wrote history")
+        check(r1_c_status == "created", f"the new order moved to {r1_c_status}")
+
+        # --- 6. B3-A R2: the migration targets the verified database -------- #
+        verified_target = decision.target
+        print(
+            f"[verify] R2 guard verified = {verified_target.describe()}"
+            f" schema={decision.schema}"
+        )
+        check(
+            db_guard.assert_migration_target(dsn).describe()
+            == verified_target.describe(),
+            "the migration target differs from the verified target",
+        )
+        # A mismatched DATABASE_URL must be refused before Alembic connects.
+        # The variants are derived from the verified DSN itself so the check
+        # does not depend on a port number written into this file.
+        parsed = resolve_target(dsn)
+        hostile_variants = (
+            ("other database", dsn.replace(parsed.database, "nuotao", 1)),
+            ("other port", dsn.replace(f":{parsed.port}", f":{parsed.port + 1}", 1)),
+            ("other host", dsn.replace(parsed.host, "db.example", 1)),
+        )
+        for label, hostile in hostile_variants:
+            if hostile == dsn:
+                failures.append(f"R2 could not build a differing {label} DSN")
+                continue
+            os.environ["DATABASE_URL"] = hostile
+            try:
+                db_guard.assert_migration_target(dsn)
+                failures.append(f"R2 accepted a migration to another {label}")
+            except db_guard.UnsafeTestDatabaseError:
+                print(f"[verify] R2 refused {label} = ok")
+        os.environ["DATABASE_URL"] = dsn
+
+        # --- 7. B3-A R3: a failed item write discards the transition -------- #
+        #
+        # On PostgreSQL the SAVEPOINT inside the transition is rolled back with
+        # the outer transaction, so the order, its history row, its log and its
+        # outbox event must all disappear together.
+        r3_order = await _seed(factory)
+        real_mark = batch_operation_service.mark_item_in_session
+
+        async def _explode(*args, **kwargs):
+            raise RuntimeError("item write failed on purpose")
+
+        batch_operation_service.mark_item_in_session = _explode
+        try:
+            r3_result = await order_batch_service.transition_batch(
+                factory,
+                principal=principal,
+                items=[
+                    order_batch_service.BatchItemRequest(order_id=r3_order)
+                ],
+                dimension="order",
+                target_status="confirmed",
+                batch_key=f"b3a-r3-{uuid4().hex[:12]}",
+                trace_id="b3a-r3",
+            )
+        finally:
+            batch_operation_service.mark_item_in_session = real_mark
+
+        r3_status = (
+            await _fetch_one(factory, select(Order).where(Order.id == r3_order))
+        ).status
+        r3_history = await _fetch_all(
+            factory,
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == r3_order
+            ),
+        )
+        r3_logs = await _fetch_all(
+            factory,
+            select(OperationLog).where(OperationLog.target_id == str(r3_order)),
+        )
+        r3_events = await _fetch_all(
+            factory,
+            select(OutboxEvent).where(
+                OutboxEvent.aggregate_id == str(r3_order)
+            ),
+        )
+        r3_item = await _fetch_one_item(factory, r3_order)
+        r3_operation = await _fetch_one(
+            factory, select(BatchOperation).where(BatchOperation.id == r3_result.operation_id)
+        )
+        print(
+            f"[verify] R3 order={r3_status} history={len(r3_history)} "
+            f"log={len(r3_logs)} outbox={len(r3_events)} "
+            f"item={r3_item.outcome if r3_item else None} "
+            f"operation={r3_operation.status if r3_operation else None}"
+        )
+        check(r3_status == "created", f"the order still moved to {r3_status}")
+        check(not r3_history, "history survived a failed item write")
+        check(not r3_logs, "operation log survived a failed item write")
+        check(not r3_events, "outbox event survived a failed item write")
+        check(
+            r3_item is not None and r3_item.outcome != "succeeded",
+            "the item claimed success",
+        )
+        check(
+            r3_operation is not None and r3_operation.status == "aborted",
+            "the operation was not reported as aborted",
+        )
+
+        # --- 8. downgrade / upgrade round trip ---------------------------- #
         await asyncio.to_thread(command.downgrade, config, "0098")
         async with engine.connect() as connection:
             tables_after = await connection.run_sync(_schema_sync)

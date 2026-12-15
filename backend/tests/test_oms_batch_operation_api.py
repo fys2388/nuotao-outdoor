@@ -223,20 +223,31 @@ def test_same_key_same_request_does_not_execute_twice(api_as, make_order, query)
     assert len(query(select(OrderStatusHistory))) == 1
 
 
-def test_same_key_different_body_still_returns_per_item_conflict(
+def test_same_key_different_body_is_refused_before_execution(
     api_as, make_order, query
 ):
-    """B2 promised a per-order 409; B3 must not turn that into a batch failure."""
+    """B3-A R1: the batch id is an identity, not a per-order hint.
+
+    A reused key with different content must be refused as a whole. Letting the
+    stored operation replay would execute an order the key never described
+    while its siblings report a per-order conflict.
+    """
     order_id = make_order()
     client = api_as("admin")
     _run_batch(client, [order_id], key="b3a-diff")
     response = _run_batch(client, [order_id], key="b3a-diff", target_status="cancelled")
 
-    assert response.status_code == 200, response.text
-    item = response.json()["items"][0]
-    assert item["outcome"] == "failed"
-    assert item["error_code"] == "IDEMPOTENCY_KEY_REUSED"
-    assert item["http_status"] == 409
+    assert response.status_code == 409, response.text
+    assert (
+        response.json()["detail"]["code"]
+        == "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"
+    )
+
+    # Nothing new was written: no second operation, no new audit row, and the
+    # original item still describes the transition that really happened.
+    assert len(query(select(BatchOperation))) == 1
+    assert len(query(select(OrderStatusHistory))) == 1
+    assert len(query(select(BatchOperationItem))) == 1
 
 
 # --------------------------------------------------------------------------- #

@@ -20,6 +20,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.models.batch_operation import (
     BatchOperation,
@@ -60,6 +61,21 @@ async def open_operation(
 
     Returns the operation id and a map from order id to item id so the execution
     loop can update the row it already created.
+
+    The batch id is the batch-level identity. It is checked **before** anything
+    is written or executed:
+
+    * same fingerprint — the request is a replay, so the stored operation is
+      returned and the per-order idempotency keys decide what actually reruns;
+    * different fingerprint — the same key is being reused for different work,
+      which is refused outright. Replaying the stored operation instead would
+      let an order that is new to this key execute while its siblings report a
+      per-order conflict, producing side effects under a key that already
+      described a different request.
+
+    Concurrency is settled by the unique index on ``(workspace_id, batch_id)``:
+    the losing writer rolls back and re-reads the winner's row, so two callers
+    can never both execute the same batch id.
     """
     fingerprint = fingerprint_request(
         operation_type=OPERATION_TYPE,
@@ -70,26 +86,11 @@ async def open_operation(
     )
 
     async with session_factory() as session:
-        existing = (
-            await session.execute(
-                select(BatchOperation).where(
-                    BatchOperation.workspace_id == principal.workspace_id,
-                    BatchOperation.batch_id == batch_id,
-                )
-            )
-        ).scalars().first()
-
+        existing = await _load_by_batch_id(
+            session, principal.workspace_id, batch_id
+        )
         if existing is not None:
-            # Reuse the stored operation in every case.
-            #
-            # A different fingerprint means the same batch id was reused with
-            # new content. Creating a second row would violate the unique batch
-            # id index, and B2 already promises that each order reports the
-            # conflict itself (409 IDEMPOTENCY_KEY_REUSED), so the per-item
-            # check must remain the one that answers. Raising here would turn a
-            # per-item 409 into a whole-batch failure and change the contract.
-            item_ids = await _load_item_ids(session, existing.id)
-            return existing.id, item_ids
+            return await _replay(session, existing, fingerprint)
 
         operation = BatchOperation(
             workspace_id=principal.workspace_id,
@@ -107,27 +108,67 @@ async def open_operation(
             trace_id=trace_id,
         )
         session.add(operation)
-        await session.flush()
 
-        item_ids: dict[UUID, UUID] = {}
-        # One row per distinct order: the execution loop skips repeats inside a
-        # batch, so creating a second row would violate the unique index before
-        # the loop ever saw it.
-        for order_id, _ in items:
-            if order_id in item_ids:
-                continue
-            row = BatchOperationItem(
-                workspace_id=principal.workspace_id,
-                operation_id=operation.id,
-                order_id=order_id,
-                outcome="pending",
-            )
-            session.add(row)
+        try:
+            # Flushing first claims the unique (workspace, batch_id) before any
+            # item row exists, so a concurrent claim is detected before this
+            # request has written anything it would have to undo.
             await session.flush()
-            item_ids[order_id] = row.id
 
-        await session.commit()
+            item_ids: dict[UUID, UUID] = {}
+            # One row per distinct order: the execution loop skips repeats
+            # inside a batch, so creating a second row would violate the unique
+            # index before the loop ever saw it.
+            for order_id, _ in items:
+                if order_id in item_ids:
+                    continue
+                row = BatchOperationItem(
+                    workspace_id=principal.workspace_id,
+                    operation_id=operation.id,
+                    order_id=order_id,
+                    outcome="pending",
+                )
+                session.add(row)
+                await session.flush()
+                item_ids[order_id] = row.id
+
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            winner = await _load_by_batch_id(
+                session, principal.workspace_id, batch_id
+            )
+            if winner is None:
+                raise
+            return await _replay(session, winner, fingerprint)
+
         return operation.id, item_ids
+
+
+async def _load_by_batch_id(
+    session: AsyncSession, workspace_id: UUID, batch_id: str
+) -> BatchOperation | None:
+    return (
+        await session.execute(
+            select(BatchOperation).where(
+                BatchOperation.workspace_id == workspace_id,
+                BatchOperation.batch_id == batch_id,
+            )
+        )
+    ).scalars().first()
+
+
+async def _replay(
+    session: AsyncSession, existing: BatchOperation, fingerprint: str
+) -> tuple[UUID, dict[UUID, UUID]]:
+    """Reuse an existing operation, or refuse a conflicting request."""
+    if existing.request_fingerprint != fingerprint:
+        raise OperationRecordError(
+            "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST: batch id "
+            f"{existing.batch_id} already describes a different request"
+        )
+    item_ids = await _load_item_ids(session, existing.id)
+    return existing.id, item_ids
 
 
 async def _load_item_ids(session: AsyncSession, operation_id: UUID) -> dict[UUID, UUID]:

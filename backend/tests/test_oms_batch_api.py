@@ -312,7 +312,15 @@ def test_per_item_key_replays(api_as, make_order):
     assert item["history_id"] == first.json()["items"][0]["history_id"]
 
 
-def test_same_batch_key_different_body_is_rejected_per_item(api_as, make_order):
+def test_same_batch_key_different_body_is_rejected_at_batch_level(api_as, make_order):
+    """B3-A R1 supersedes the per-item answer for a reused batch id.
+
+    B2 left this to the per-order idempotency check. That is not enough for a
+    batch key: an order that is new to the key has no per-order record yet, so
+    it would execute while its siblings reported a conflict — real side effects
+    under a key that already described different work. The whole call is now
+    refused before any order is touched.
+    """
     order_id = make_order()
     client = api_as("admin")
     client.post(BASE, json=_body([order_id]), headers={"Idempotency-Key": "bk-diff"})
@@ -321,11 +329,10 @@ def test_same_batch_key_different_body_is_rejected_per_item(api_as, make_order):
         json=_body([order_id], target_status="cancelled"),
         headers={"Idempotency-Key": "bk-diff"},
     )
-    assert response.status_code == 200, response.text
-    item = response.json()["items"][0]
-    assert item["outcome"] == "failed"
-    assert item["error_code"] == "IDEMPOTENCY_KEY_REUSED"
-    assert item["http_status"] == 409
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"
+    assert detail["batch_id"]
 
 
 def test_batch_id_is_stable_across_retries(api_as, make_order):

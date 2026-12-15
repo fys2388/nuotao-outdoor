@@ -182,6 +182,24 @@ def _is_unknown_integrity(exc: IntegrityError) -> bool:
     return not any(name in text for name in KNOWN_BUSINESS_INTEGRITY_CONSTRAINTS)
 
 
+async def _discard_unrecorded_item(session: AsyncSession) -> tuple[str, bool]:
+    """Roll back a transition whose item row could not be written.
+
+    Returns the error code and whether the item may be retried. A clean
+    rollback proves nothing was applied, so the per-order idempotency key was
+    never stored and a retry with the same key is safe. A failed rollback
+    leaves the outcome unknown, and an unknown outcome is never retryable.
+    """
+    try:
+        await session.rollback()
+    except Exception:
+        logger.error(
+            "rollback after item persistence failure also failed", exc_info=True
+        )
+        return "ITEM_PERSISTENCE_UNKNOWN", False
+    return "ITEM_PERSISTENCE_FAILED", True
+
+
 async def transition_batch(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -461,16 +479,60 @@ async def transition_batch(
                 # Same transaction as the order change, its audit row, its
                 # operation log and its outbox event: the item result can never
                 # describe a transition that was not committed with it.
-                await batch_operation_service.mark_item_in_session(
-                    session,
-                    item_ids[item.order_id],
-                    outcome="succeeded",
-                    from_status=outcome.from_status,
-                    to_status=outcome.to_status,
-                    history_id=outcome.history_id,
-                    replayed=outcome.replayed,
-                    idempotency_key=item_key,
-                )
+                #
+                # If this write fails, the whole transaction is discarded rather
+                # than committed without its item row. Keeping the order change
+                # while losing the record of it would leave a committed
+                # transition that no batch query can explain.
+                try:
+                    await batch_operation_service.mark_item_in_session(
+                        session,
+                        item_ids[item.order_id],
+                        outcome="succeeded",
+                        from_status=outcome.from_status,
+                        to_status=outcome.to_status,
+                        history_id=outcome.history_id,
+                        replayed=outcome.replayed,
+                        idempotency_key=item_key,
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "batch item persistence failed: batch_id=%s order=%s trace=%s",
+                        batch_id,
+                        item.order_id,
+                        trace_id,
+                        exc_info=True,
+                    )
+                    code, retryable = await _discard_unrecorded_item(session)
+                    result.items.append(
+                        BatchItemResult(
+                            order_id=item.order_id,
+                            outcome=(
+                                BatchItemOutcome.FAILED
+                                if retryable
+                                else BatchItemOutcome.UNCERTAIN
+                            ),
+                            error_code=code,
+                            detail=type(exc).__name__,
+                            retryable=retryable,
+                        )
+                    )
+                    if retryable:
+                        result.failed += 1
+                    else:
+                        result.uncertain += 1
+                    result.processed += 1
+                    result.aborted = True
+                    result.abort_reason = BatchAbortReason.UNEXPECTED_ERROR
+                    await batch_operation_service.mark_item(
+                        session_factory,
+                        item_ids[item.order_id],
+                        outcome="failed" if retryable else "uncertain",
+                        error_code=code,
+                        detail=type(exc).__name__,
+                        retryable=retryable,
+                    )
+                    break
 
             try:
                 await session.commit()

@@ -204,18 +204,36 @@ async def transition_order_status_batch(
     # while each item still gets an isolated session and transaction.
     factory = async_sessionmaker(session.bind, expire_on_commit=False)
 
-    result = await order_batch_service.transition_batch(
-        factory,
-        principal=principal,
-        items=items,
-        dimension=body.dimension,
-        target_status=body.target_status,
-        expected_current_status=body.expected_current_status,
-        reason=body.reason,
-        metadata=body.metadata,
-        batch_key=idempotency_key,
-        trace_id=get_trace_id(),
-    )
+    try:
+        result = await order_batch_service.transition_batch(
+            factory,
+            principal=principal,
+            items=items,
+            dimension=body.dimension,
+            target_status=body.target_status,
+            expected_current_status=body.expected_current_status,
+            reason=body.reason,
+            metadata=body.metadata,
+            batch_key=idempotency_key,
+            trace_id=get_trace_id(),
+        )
+    except order_batch_service.BatchConflictError as exc:
+        # The batch id already describes a different request. Refusing the
+        # whole call is what stops a new order from executing under a key that
+        # was issued for other content; the response is a batch-level conflict,
+        # not a per-item one.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": order_batch_service.BatchConflictError.code,
+                "message": str(exc),
+                "batch_id": order_batch_service.derive_batch_id(
+                    principal.workspace_id, idempotency_key
+                )
+                if idempotency_key
+                else None,
+            },
+        ) from exc
 
     return BatchStatusOut(
         batch_id=result.batch_id,

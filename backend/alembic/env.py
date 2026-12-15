@@ -1,6 +1,7 @@
 """Alembic environment: wires migrations to the app's async engine."""
 
 import asyncio
+import os
 from logging.config import fileConfig
 
 from sqlalchemy import pool
@@ -15,7 +16,51 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+#: Key under which a guarded test run hands over the DSN it verified. It lives
+#: in ``Config.attributes`` (in-process) rather than an environment variable so
+#: the value cannot be re-read from a file that changed after verification.
+GUARD_VERIFIED_DSN = "guard_verified_dsn"
+
+
+def _resolve_url() -> str:
+    """The single database URL this migration run may touch.
+
+    Two paths exist:
+
+    * a destructive-test run calls the guard first and passes the verified DSN
+      in ``Config.attributes``; that value wins, and ``DATABASE_URL`` is only
+      allowed to agree with it (driver, host, port and database must match);
+    * an ordinary deployment run has no attribute and uses the configured
+      ``DATABASE_URL``.
+
+    ``get_settings()`` is ``lru_cache``d, so an environment variable changed
+    after startup would not be reflected there. Comparing against the raw
+    environment value as well keeps the check honest in both cases.
+    """
+    verified = config.attributes.get(GUARD_VERIFIED_DSN)
+    if verified is None:
+        return get_settings().database_url
+
+    from app.core.db_target import TargetMismatchError, assert_same_target
+
+    settings_url = get_settings().database_url
+    environment_url = (os.environ.get("DATABASE_URL") or "").strip()
+    for label, candidate in (
+        ("DATABASE_URL (settings)", settings_url),
+        ("DATABASE_URL (environment)", environment_url),
+    ):
+        if not candidate:
+            continue
+        try:
+            assert_same_target(verified, candidate, context=label)
+        except TargetMismatchError as exc:
+            # Fail closed: the guard verified one database and this run would
+            # migrate another, so refuse rather than migrate anything.
+            raise RuntimeError(str(exc)) from exc
+    return verified
+
+
+config.set_main_option("sqlalchemy.url", _resolve_url())
 
 # Drivers acceptable to the async migration engine, normalized to asyncpg.
 _ASYNC_PG_DRIVER = "postgresql+asyncpg"
