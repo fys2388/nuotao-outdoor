@@ -40,6 +40,7 @@ from app.models.order import Order
 from app.models.order_status_history import OrderStatusHistory
 from app.models.outbox import OutboxEvent
 from app.services import order_batch_service, order_status_service
+from tests import db_guard
 
 WORKSPACE = DEFAULT_WORKSPACE_ID
 BATCH_KEY = "r36-postgres-verification"
@@ -128,30 +129,34 @@ async def main() -> int:
             print(f"FAIL: expected postgresql, got {dialect}")
             return 3
 
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-            without_history = [
-                table
-                for table in Base.metadata.sorted_tables
-                if table.name != "order_status_history"
-            ]
-            await conn.run_sync(
-                lambda sync_conn: Base.metadata.create_all(
-                    sync_conn, tables=without_history
+        # Destructive setup goes through the shared guard; it refuses unless
+        # the target is a declared disposable database and resets only the
+        # dedicated test schema.
+        async with db_guard.open_test_schema(engine, dsn) as decision:
+            print(f"[verify] guard schema  = {decision.schema}")
+            async with engine.begin() as conn:
+                await conn.execute(text(f'SET search_path TO "{decision.schema}"'))
+                without_history = [
+                    table
+                    for table in Base.metadata.sorted_tables
+                    if table.name != "order_status_history"
+                ]
+                await conn.run_sync(
+                    lambda sync_conn: Base.metadata.create_all(
+                        sync_conn, tables=without_history
+                    )
                 )
-            )
-            await conn.execute(
-                text(
-                    "ALTER TABLE orders ADD CONSTRAINT "
-                    "uq_orders_workspace_id_id UNIQUE (workspace_id, id)"
+                await conn.execute(
+                    text(
+                        "ALTER TABLE orders ADD CONSTRAINT "
+                        "uq_orders_workspace_id_id UNIQUE (workspace_id, id)"
+                    )
                 )
-            )
-            await conn.run_sync(
-                lambda sync_conn: Base.metadata.create_all(
-                    sync_conn, tables=[OrderStatusHistory.__table__]
+                await conn.run_sync(
+                    lambda sync_conn: Base.metadata.create_all(
+                        sync_conn, tables=[OrderStatusHistory.__table__]
+                    )
                 )
-            )
 
         factory = async_sessionmaker(engine, expire_on_commit=False)
         ids = [await _seed_order(factory) for _ in range(4)]

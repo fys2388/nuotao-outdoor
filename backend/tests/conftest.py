@@ -67,6 +67,7 @@ from app.main import app
 from app.models.order_status_history import OrderStatusHistory
 from app.models.user import User
 from app.schemas.user import UserResponse
+from tests import db_guard
 
 
 @pytest.fixture()
@@ -82,16 +83,13 @@ async def db_engine():
     url = os.environ.get("TEST_DATABASE_URL")
     if url:
         engine = create_async_engine(url)
-        async with engine.begin() as conn:
-            # Recreate the schema rather than dropping tables: several tables
-            # carry triggers and cross-table constraints that make a plain
-            # drop_all fail, and order_status_history rejects TRUNCATE.
-            await conn.execute(text("DROP SCHEMA public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-            # Migration 0098 adds UNIQUE (workspace_id, id) so the composite
-            # foreign key from order_status_history resolves, but create_all
-            # only emits what the models declare. Create everything except that
-            # table, add the constraint, then create the dependent table.
+        # Destructive setup goes through the shared guard: it refuses unless
+        # the target is a declared disposable database, and it resets only the
+        # dedicated test schema rather than the whole public schema.
+        async with db_guard.open_test_schema(engine, url) as decision, engine.begin() as conn:
+            await conn.execute(
+                text(f'SET search_path TO "{decision.schema}"')
+            )
             without_history = [
                 table
                 for table in Base.metadata.sorted_tables
