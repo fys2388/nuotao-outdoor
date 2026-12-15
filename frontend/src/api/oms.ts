@@ -280,19 +280,24 @@ export const BATCH_ERROR_CODES = {
 } as const
 
 /**
- * Read ``detail.code`` from a batch error.
+ * Read the structured error code out of a batch error.
  *
- * The endpoints answer with a structured detail object, but a FastAPI
- * validation error puts a list there instead, so the shape is checked rather
- * than assumed. Returns ``null`` when no code is present.
+ * The endpoints answer with ``{"detail": {"code": ...}}`` and the client stores
+ * the whole parsed body, so the code lives one level down; a bare
+ * ``{"code": ...}`` is accepted too. A FastAPI validation error puts a list in
+ * ``detail`` instead, so the shape is checked rather than assumed.
  */
 export function batchErrorCode(error: unknown): string | null {
   if (!(error instanceof ApiError)) {
     return null
   }
-  const detail = (error as ApiError & { detail?: unknown }).detail
-  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
-    const code = (detail as { code?: unknown }).code
+  const stored = (error as ApiError & { detail?: unknown }).detail
+  const inner =
+    stored && typeof stored === 'object' && !Array.isArray(stored) && 'detail' in stored
+      ? (stored as { detail: unknown }).detail
+      : stored
+  if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+    const code = (inner as { code?: unknown }).code
     if (typeof code === 'string') {
       return code
     }
@@ -464,6 +469,37 @@ function filenameFromDisposition(header: string | null, fallback: string): strin
 }
 
 /**
+ * Turn an error body into a readable message.
+ *
+ * The batch endpoints answer with ``{"detail": {"code", "message"}}``; calling
+ * ``String()`` on that object would show ``[object Object]`` to the operator, so
+ * the structured fields are read explicitly and only a plain string detail is
+ * used as-is.
+ */
+function messageFromPayload(payload: unknown, status: number): string {
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const inner = (payload as { detail?: unknown }).detail
+    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+      const message = (inner as { message?: unknown }).message
+      if (typeof message === 'string' && message) {
+        return message
+      }
+      const code = (inner as { code?: unknown }).code
+      if (typeof code === 'string' && code) {
+        return code
+      }
+    }
+    if (typeof inner === 'string' && inner) {
+      return inner
+    }
+  }
+  if (typeof payload === 'string' && payload) {
+    return payload
+  }
+  return `导出失败（HTTP ${status}）`
+}
+
+/**
  * Download one operation's items as CSV.
  *
  * 409 (operation still running), 413 (over the 10,000 row ceiling), 403 (either
@@ -484,11 +520,12 @@ export async function downloadBatchOperationCsv(
     const payload = contentType.includes('application/json')
       ? await response.json().catch(() => null)
       : await response.text().catch(() => '')
-    const detail =
-      (payload && typeof payload === 'object' && 'detail' in payload
-        ? String((payload as { detail: unknown }).detail)
-        : '') || `导出失败（HTTP ${response.status}）`
-    throw new ApiError(detail, response.status, payload, undefined)
+    throw new ApiError(
+      messageFromPayload(payload, response.status),
+      response.status,
+      payload,
+      undefined,
+    )
   }
 
   return {

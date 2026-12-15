@@ -305,7 +305,17 @@ export default function BatchOperationPanel({
               showIcon
               style={{ marginBottom: 12 }}
               message="检测到未完成的批次"
-              description="当前选择的订单或目标状态与上次未完成的批次不同。继续将放弃旧批次并生成新的批次标识。"
+              description={
+                <>
+                  <div>
+                    当前选择的订单或目标状态与上次未完成的批次不同。继续将放弃本地保存的批次标识并生成新的标识。
+                  </div>
+                  <div style={{ marginTop: 6 }}>
+                    放弃旧标识<b>不会撤销后端已经执行或仍在执行的旧批次</b>。
+                    旧批次的真实结果需要到批次记录中核实，请不要把这里的操作理解为取消。
+                  </div>
+                </>
+              }
               action={
                 <Button
                   size="small"

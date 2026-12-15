@@ -26,6 +26,7 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import { DownloadOutlined, ReloadOutlined } from '@ant-design/icons'
 import dayjs, { type Dayjs } from 'dayjs'
+import { useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import {
   MAX_BATCH_ITEMS,
@@ -107,6 +108,7 @@ function StatusTag({ value, raw, derived }: { value: string; raw: string | null;
 }
 
 export default function OmsOrdersPage() {
+  const navigate = useNavigate()
   const [data, setData] = useState<OmsOrderList | null>(null)
   const [loading, setLoading] = useState(false)
   const [page, setPage] = useState(1)
@@ -375,6 +377,7 @@ export default function OmsOrdersPage() {
             >
               批量变更{selected.size > 0 ? `（${selected.size}）` : ''}
             </Button>
+            <Button onClick={() => navigate('/oms/batches')}>批次记录</Button>
             {selected.size > 0 ? (
               <Button type="link" onClick={clearSelection}>
                 清空选择
