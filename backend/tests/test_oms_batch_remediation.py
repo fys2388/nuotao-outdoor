@@ -320,7 +320,14 @@ def test_commit_failure_is_uncertain_and_aborts(api_as, make_order, monkeypatch)
     async def fake(session, **kwargs):
         return _FakeOutcome()
 
-    async def exploding_commit():
+    commit_calls = {"n": 0}
+
+    async def exploding_commit(self):
+        # The first commit belongs to the operation row that B3-A writes before
+        # execution; only the per-item commit is meant to fail here.
+        commit_calls["n"] += 1
+        if commit_calls["n"] <= 1:
+            return None
         raise RuntimeError("commit lost the connection")
 
     monkeypatch.setattr(order_status_service, "transition", fake)

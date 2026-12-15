@@ -80,13 +80,14 @@ async def open_operation(
         ).scalars().first()
 
         if existing is not None:
-            if existing.request_fingerprint != fingerprint:
-                raise OperationRecordError(
-                    "batch id was already used for a different request"
-                )
-            if existing.status == "running":
-                raise OperationRecordError("this batch is already running")
-            # Same id and same request: hand back the stored operation.
+            # Reuse the stored operation in every case.
+            #
+            # A different fingerprint means the same batch id was reused with
+            # new content. Creating a second row would violate the unique batch
+            # id index, and B2 already promises that each order reports the
+            # conflict itself (409 IDEMPOTENCY_KEY_REUSED), so the per-item
+            # check must remain the one that answers. Raising here would turn a
+            # per-item 409 into a whole-batch failure and change the contract.
             item_ids = await _load_item_ids(session, existing.id)
             return existing.id, item_ids
 
@@ -109,7 +110,12 @@ async def open_operation(
         await session.flush()
 
         item_ids: dict[UUID, UUID] = {}
+        # One row per distinct order: the execution loop skips repeats inside a
+        # batch, so creating a second row would violate the unique index before
+        # the loop ever saw it.
         for order_id, _ in items:
+            if order_id in item_ids:
+                continue
             row = BatchOperationItem(
                 workspace_id=principal.workspace_id,
                 operation_id=operation.id,
@@ -177,20 +183,26 @@ async def mark_item(
     idempotency_key: str | None = None,
 ) -> None:
     """Update an item in its own transaction (used after a rollback)."""
-    async with session_factory() as session:
-        await session.execute(
-            update(BatchOperationItem)
-            .where(BatchOperationItem.id == item_id)
-            .values(
-                outcome=outcome,
-                error_code=error_code,
-                http_status=http_status,
-                detail=redact_detail(detail),
-                retryable=retryable,
-                idempotency_key=idempotency_key,
+    try:
+        async with session_factory() as session:
+            await session.execute(
+                update(BatchOperationItem)
+                .where(BatchOperationItem.id == item_id)
+                .values(
+                    outcome=outcome,
+                    error_code=error_code,
+                    http_status=http_status,
+                    detail=redact_detail(detail),
+                    retryable=retryable,
+                    idempotency_key=idempotency_key,
+                )
             )
-        )
-        await session.commit()
+            await session.commit()
+    except Exception:
+        # Recording is bookkeeping, not the business outcome: the caller has
+        # already decided what this item did, and losing the row must not turn a
+        # reported result into a crash.
+        logger.error("failed to record batch item outcome", exc_info=True)
 
 
 async def mark_remaining_not_executed(
@@ -217,30 +229,33 @@ async def close_operation(
     abort_reason: str | None = None,
 ) -> None:
     """Recompute the counters from the item rows and finish the operation."""
-    async with session_factory() as session:
-        rows = (
+    try:
+        async with session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(BatchOperationItem.outcome).where(
+                        BatchOperationItem.operation_id == operation_id
+                    )
+                )
+            ).scalars().all()
+
+            counts = count_outcomes(list(rows))
+            processed = sum(counts.values())
+
             await session.execute(
-                select(BatchOperationItem.outcome).where(
-                    BatchOperationItem.operation_id == operation_id
+                update(BatchOperation)
+                .where(BatchOperation.id == operation_id)
+                .values(
+                    status=status,
+                    abort_reason=abort_reason,
+                    processed=processed,
+                    succeeded=counts["succeeded"],
+                    failed=counts["failed"],
+                    uncertain=counts["uncertain"],
+                    skipped=counts["skipped"],
+                    not_executed=counts["not_executed"],
                 )
             )
-        ).scalars().all()
-
-        counts = count_outcomes(list(rows))
-        processed = sum(counts.values())
-
-        await session.execute(
-            update(BatchOperation)
-            .where(BatchOperation.id == operation_id)
-            .values(
-                status=status,
-                abort_reason=abort_reason,
-                processed=processed,
-                succeeded=counts["succeeded"],
-                failed=counts["failed"],
-                uncertain=counts["uncertain"],
-                skipped=counts["skipped"],
-                not_executed=counts["not_executed"],
-            )
-        )
-        await session.commit()
+            await session.commit()
+    except Exception:
+        logger.error("failed to close batch operation %s", operation_id, exc_info=True)

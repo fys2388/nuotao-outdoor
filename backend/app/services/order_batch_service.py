@@ -116,6 +116,7 @@ class BatchResult:
     batch_id_stable: bool
     retry_safe: bool
     total: int
+    operation_id: UUID | None = None
     processed: int = 0
     succeeded: int = 0
     failed: int = 0
@@ -193,7 +194,7 @@ async def transition_batch(
     metadata: dict[str, Any] | None = None,
     batch_key: str | None = None,
     trace_id: str | None = None,
-    record: bool = False,
+    record: bool = True,
 ) -> BatchResult:
     """Apply one transition to many orders.
 
@@ -233,10 +234,11 @@ async def transition_batch(
 
     # Persist the operation before executing anything so the result is
     # queryable even if the caller never receives the response.
-    _item_ids: dict[UUID, UUID] = {}
+    operation_id: UUID | None = None
+    item_ids: dict[UUID, UUID] = {}
     if record:
         try:
-            _operation_id, _item_ids = await batch_operation_service.open_operation(
+            operation_id, item_ids = await batch_operation_service.open_operation(
                 session_factory,
                 principal=principal,
                 batch_id=batch_id,
@@ -289,6 +291,16 @@ async def transition_batch(
                 # Authorisation failure for this order: a business-style denial
                 # that must not abort the batch.
                 await session.rollback()
+                if operation_id is not None:
+                    await batch_operation_service.mark_item(
+                        session_factory,
+                        item_ids[item.order_id],
+                        outcome="failed",
+                        error_code=exc.code,
+                        http_status=403,
+                        detail=type(exc).__name__,
+                        idempotency_key=item_key,
+                    )
                 result.items.append(
                     BatchItemResult(
                         order_id=item.order_id,
@@ -304,6 +316,16 @@ async def transition_batch(
             except OrderStatusError as exc:
                 # Category A: business failure. Only this item is affected.
                 await session.rollback()
+                if operation_id is not None:
+                    await batch_operation_service.mark_item(
+                        session_factory,
+                        item_ids[item.order_id],
+                        outcome="failed",
+                        error_code=exc.code,
+                        http_status=exc.http_status,
+                        detail=type(exc).__name__,
+                        idempotency_key=item_key,
+                    )
                 result.items.append(
                     BatchItemResult(
                         order_id=item.order_id,
@@ -341,6 +363,19 @@ async def transition_batch(
                     result.processed += 1
                     result.aborted = True
                     result.abort_reason = BatchAbortReason.UNKNOWN_INTEGRITY_ERROR
+                    if operation_id is not None:
+                        await batch_operation_service.mark_item(
+                            session_factory,
+                            item_ids[item.order_id],
+                            outcome="uncertain",
+                            error_code=(
+                                BatchAbortReason.UNKNOWN_INTEGRITY_ERROR.value
+                            ),
+                            detail=type(exc).__name__,
+                            # Not retryable: a new key would bypass the guarantee
+                            # that the original attempt did not take effect.
+                            retryable=False,
+                        )
                     break
                 # Known constraint: treat as a business failure and continue.
                 result.items.append(
@@ -378,6 +413,15 @@ async def transition_batch(
                 result.processed += 1
                 result.aborted = True
                 result.abort_reason = BatchAbortReason.INFRASTRUCTURE_ERROR
+                if operation_id is not None:
+                    await batch_operation_service.mark_item(
+                        session_factory,
+                        item_ids[item.order_id],
+                        outcome="failed",
+                        error_code=BatchAbortReason.INFRASTRUCTURE_ERROR.value,
+                        detail=type(exc).__name__,
+                        retryable=True,
+                    )
                 break
             except Exception as exc:
                 # Category D: never swallow a programming error.
@@ -402,7 +446,31 @@ async def transition_batch(
                 result.processed += 1
                 result.aborted = True
                 result.abort_reason = BatchAbortReason.UNEXPECTED_ERROR
+                if operation_id is not None:
+                    await batch_operation_service.mark_item(
+                        session_factory,
+                        item_ids[item.order_id],
+                        outcome="uncertain",
+                        error_code=BatchAbortReason.UNEXPECTED_ERROR.value,
+                        detail=type(exc).__name__,
+                        retryable=False,
+                    )
                 break
+
+            if operation_id is not None:
+                # Same transaction as the order change, its audit row, its
+                # operation log and its outbox event: the item result can never
+                # describe a transition that was not committed with it.
+                await batch_operation_service.mark_item_in_session(
+                    session,
+                    item_ids[item.order_id],
+                    outcome="succeeded",
+                    from_status=outcome.from_status,
+                    to_status=outcome.to_status,
+                    history_id=outcome.history_id,
+                    replayed=outcome.replayed,
+                    idempotency_key=item_key,
+                )
 
             try:
                 await session.commit()
@@ -429,6 +497,17 @@ async def transition_batch(
                 result.processed += 1
                 result.aborted = True
                 result.abort_reason = BatchAbortReason.COMMIT_OUTCOME_UNKNOWN
+                if operation_id is not None:
+                    await batch_operation_service.mark_item(
+                        session_factory,
+                        item_ids[item.order_id],
+                        outcome="uncertain",
+                        error_code=BatchAbortReason.COMMIT_OUTCOME_UNKNOWN.value,
+                        detail="commit outcome unknown",
+                        # Must not be auto-retried: a fresh key would discard the
+                        # per-order guard that proves the attempt did not apply.
+                        retryable=False,
+                    )
                 break
 
             result.items.append(
@@ -443,5 +522,33 @@ async def transition_batch(
             )
             result.succeeded += 1
             result.processed += 1
+
+    if operation_id is not None:
+        # Items the loop never reached after an abort must not stay pending.
+        pending = [
+            item_ids[i.order_id]
+            for i in items
+            if i.order_id in item_ids
+            and i.order_id
+            not in {entry.order_id for entry in result.items if entry.outcome != "pending"}
+        ]
+        try:
+            await batch_operation_service.mark_remaining_not_executed(
+                session_factory, pending
+            )
+            await batch_operation_service.close_operation(
+                session_factory,
+                operation_id,
+                status="aborted" if result.aborted else "completed",
+                abort_reason=(
+                    result.abort_reason.value if result.abort_reason else None
+                ),
+            )
+        except Exception:
+            # Bookkeeping must not turn a reported batch result into a crash.
+            logger.error(
+                "failed to finalise batch operation %s", operation_id, exc_info=True
+            )
+        result.operation_id = operation_id
 
     return result
