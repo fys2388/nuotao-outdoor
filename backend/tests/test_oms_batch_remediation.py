@@ -340,7 +340,7 @@ def test_commit_failure_is_uncertain_and_aborts(api_as, make_order, monkeypatch)
 
 
 def test_committed_items_survive_a_later_failure(
-    api_as, make_order, query, monkeypatch
+    api_as, make_order, query, monkeypatch, db_session
 ):
     """R3-6 — real persistence, not a scripted success.
 
@@ -350,6 +350,10 @@ def test_committed_items_survive_a_later_failure(
     order must never be executed. Afterwards the first two rows must still be
     readable, which is the evidence that each item really owns its transaction.
     """
+    # Printed so the run itself records which backend the assertions ran on;
+    # set TEST_DATABASE_URL to exercise this case against PostgreSQL.
+    print(f"[R3-6] db dialect = {db_session.bind.dialect.name}")
+
     ids = [make_order() for _ in range(4)]
 
     original_transition = order_status_service.transition

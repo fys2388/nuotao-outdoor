@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import logging
+import os
 import sys
 import types
 from datetime import UTC, datetime
@@ -11,6 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -62,19 +64,62 @@ from app.api.v1.endpoints.auth import get_current_user, get_current_workspace_id
 from app.core.database import Base, get_db
 from app.core.workspace import DEFAULT_WORKSPACE_ID
 from app.main import app
+from app.models.order_status_history import OrderStatusHistory
 from app.models.user import User
 from app.schemas.user import UserResponse
 
 
 @pytest.fixture()
 async def db_engine():
-    """In-memory SQLite engine with all models created (no external deps)."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        poolclass=StaticPool,
-    )
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    """Engine for the test database.
+
+    Defaults to in-memory SQLite so the suite needs no external service. When
+    ``TEST_DATABASE_URL`` is set the same fixtures run against that PostgreSQL
+    database, which is how the persistence- and concurrency-sensitive cases are
+    verified. The schema is recreated per test either way, so the two modes stay
+    isolated.
+    """
+    url = os.environ.get("TEST_DATABASE_URL")
+    if url:
+        engine = create_async_engine(url)
+        async with engine.begin() as conn:
+            # Recreate the schema rather than dropping tables: several tables
+            # carry triggers and cross-table constraints that make a plain
+            # drop_all fail, and order_status_history rejects TRUNCATE.
+            await conn.execute(text("DROP SCHEMA public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+            # Migration 0098 adds UNIQUE (workspace_id, id) so the composite
+            # foreign key from order_status_history resolves, but create_all
+            # only emits what the models declare. Create everything except that
+            # table, add the constraint, then create the dependent table.
+            without_history = [
+                table
+                for table in Base.metadata.sorted_tables
+                if table.name != "order_status_history"
+            ]
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(
+                    sync_conn, tables=without_history
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE orders ADD CONSTRAINT "
+                    "uq_orders_workspace_id_id UNIQUE (workspace_id, id)"
+                )
+            )
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(
+                    sync_conn, tables=[OrderStatusHistory.__table__]
+                )
+            )
+    else:
+        engine = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            poolclass=StaticPool,
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
     yield engine
     await engine.dispose()
 
