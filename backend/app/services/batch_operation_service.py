@@ -17,6 +17,7 @@ The batch stays non-atomic: item two may be committed while item three fails.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
@@ -56,6 +57,7 @@ async def open_operation(
     target_status: str,
     expected_current_status: str | None,
     trace_id: str | None,
+    parent_operation_id: UUID | None = None,
 ) -> tuple[UUID, dict[UUID, UUID]]:
     """Create the operation plus one pending row per order.
 
@@ -83,6 +85,7 @@ async def open_operation(
         target_status=target_status,
         expected_current_status=expected_current_status,
         order_ids=[order_id for order_id, _ in items],
+        parent_operation_id=parent_operation_id,
     )
 
     async with session_factory() as session:
@@ -105,6 +108,7 @@ async def open_operation(
             source=principal.audit_source,
             status="running",
             total=len(items),
+            parent_operation_id=parent_operation_id,
             trace_id=trace_id,
         )
         session.add(operation)
@@ -459,3 +463,137 @@ async def list_items(
     ).scalars().all()
 
     return list(rows), total
+
+
+# --------------------------------------------------------------------------- #
+# B3-B: selecting what may be retried
+#
+# The table below is the review's ruling, one row per outcome. It is the single
+# place that decides retryability, so the "new batch_key", "explicit item list"
+# and "clicked twice" paths cannot drift apart.
+# --------------------------------------------------------------------------- #
+
+#: Why an item may not be retried. Surfaced as the error code so an operator can
+#: tell a permanent refusal from a "verify first" one.
+RETRY_REFUSAL_REASONS: dict[str, str] = {
+    "failed": "FAILED_NOT_RETRYABLE",
+    "uncertain": "UNCERTAIN_REQUIRES_VERIFICATION",
+    "succeeded": "ALREADY_SUCCEEDED",
+    "skipped": "SKIPPED_DUPLICATE_IN_BATCH",
+    "not_executed": "NOT_EXECUTED",
+    "pending": "STILL_PENDING",
+}
+
+#: The two codes that mean "the commit outcome is unknown". They are called out
+#: separately because they must never be retried, whatever ``retryable`` says.
+UNCERTAIN_COMMIT_CODES: frozenset[str] = frozenset(
+    {"COMMIT_OUTCOME_UNKNOWN", "ITEM_PERSISTENCE_UNKNOWN"}
+)
+
+
+def retry_refusal(item: BatchOperationItem) -> str | None:
+    """Return the reason this item cannot be retried, or ``None`` if it can.
+
+    Only ``failed`` with ``retryable`` true is retryable. ``uncertain`` is
+    refused even when a row carries ``retryable`` true, because an unknown
+    commit outcome has to be verified before anything runs again — otherwise a
+    fresh key would silently bypass the per-order guard that proves the original
+    attempt did not take effect.
+    """
+    if item.outcome != "failed":
+        return RETRY_REFUSAL_REASONS.get(item.outcome, "NOT_RETRYABLE")
+    if item.error_code in UNCERTAIN_COMMIT_CODES:
+        return RETRY_REFUSAL_REASONS["uncertain"]
+    if not item.retryable:
+        return RETRY_REFUSAL_REASONS["failed"]
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class RetrySelection:
+    """What a retry request resolved to, before anything executes."""
+
+    parent: BatchOperation
+    retryable: list[BatchOperationItem]
+    refused: list[tuple[BatchOperationItem, str]]
+
+
+class RetrySelectionError(RuntimeError):
+    """The retry request cannot proceed; carries the code to return."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+async def select_retryable(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    operation_id: UUID,
+    item_ids: list[UUID] | None,
+) -> RetrySelection:
+    """Resolve a retry request against one parent operation.
+
+    Every check happens here, before any order transition: a request that is
+    going to be refused must not have executed anything first.
+    """
+    parent = await get_operation(
+        session, workspace_id=workspace_id, operation_id=operation_id
+    )
+    if parent is None:
+        raise RetrySelectionError("OPERATION_NOT_FOUND", "batch operation not found")
+
+    conditions = [
+        BatchOperationItem.workspace_id == workspace_id,
+        BatchOperationItem.operation_id == operation_id,
+    ]
+    if item_ids:
+        conditions.append(BatchOperationItem.id.in_(item_ids))
+
+    rows = list(
+        (
+            await session.execute(
+                select(BatchOperationItem)
+                .where(*conditions)
+                .order_by(BatchOperationItem.created_at.asc())
+            )
+        ).scalars().all()
+    )
+
+    if item_ids:
+        found = {row.id for row in rows}
+        missing = [item_id for item_id in item_ids if item_id not in found]
+        if missing:
+            # Also the answer for an item that exists in another workspace or
+            # another operation: the caller cannot use this endpoint to probe.
+            raise RetrySelectionError(
+                "ITEM_NOT_IN_OPERATION",
+                "item ids must belong to the operation being retried",
+            )
+
+    retryable: list[BatchOperationItem] = []
+    refused: list[tuple[BatchOperationItem, str]] = []
+    for row in rows:
+        reason = retry_refusal(row)
+        if reason is None:
+            retryable.append(row)
+        else:
+            refused.append((row, reason))
+
+    if not retryable:
+        raise RetrySelectionError(
+            "NOTHING_TO_RETRY",
+            "no item of this operation may be retried",
+        )
+
+    # An explicit list is a request for exactly those items: refusing silently
+    # would let a caller believe a succeeded item was retried.
+    if item_ids and refused:
+        first_row, reason = refused[0]
+        raise RetrySelectionError(
+            f"ITEM_NOT_RETRYABLE: {reason}",
+            f"item {first_row.id} cannot be retried: {reason}",
+        )
+
+    return RetrySelection(parent=parent, retryable=retryable, refused=refused)

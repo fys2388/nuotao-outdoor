@@ -213,6 +213,7 @@ async def transition_batch(
     batch_key: str | None = None,
     trace_id: str | None = None,
     record: bool = True,
+    parent_operation_id: UUID | None = None,
 ) -> BatchResult:
     """Apply one transition to many orders.
 
@@ -265,6 +266,7 @@ async def transition_batch(
                 target_status=target_status,
                 expected_current_status=expected_current_status,
                 trace_id=trace_id,
+                parent_operation_id=parent_operation_id,
             )
         except batch_operation_service.OperationRecordError as exc:
             raise BatchConflictError(str(exc)) from exc

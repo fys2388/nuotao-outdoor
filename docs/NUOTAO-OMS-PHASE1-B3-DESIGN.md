@@ -200,19 +200,53 @@ GET /api/v1/oms/batch-operations/{operation_id}/items?outcome=failed&page=1&page
 ```http
 POST /api/v1/oms/batch-operations/{operation_id}/retry-failed
 {
-  "new_batch_key": "retry-2026-12-15-001",
-  "item_keys": ["per-item-key-1"]   // 可选：只重提指定项
+  "new_batch_key": "retry-2026-12-15-001",   // 可选；缺省由服务端生成 retry-<uuid>
+  "item_ids": ["item-uuid-1", "item-uuid-2"] // 可选：只重提指定项
 }
 ```
 
 响应：与 B2 的 `BatchStatusOut` 结构一致，**加上** `parent_operation_id`。
 
-**规则**：
-- 只重提 `outcome in ('failed','uncertain') and retryable=true`
-- 若无可重提项 → 422 `NOTHING_TO_RETRY`
-- `new_batch_key` 必须与 `parent.batch_key` 不同 → 否则 422 `RETRY_REQUIRES_NEW_BATCH_KEY`
-- `new_batch_key` 已存在于同 workspace → 409 `IDEMPOTENCY_KEY_REUSED`
-- 每笔使用 `derive_item_key(new_batch_key, order_id)` 或客户端提供的 item key
+#### 可重提判定（B3-B 裁定表，逐行实现，不得放宽）
+
+| 原 outcome | `retryable` | 是否允许重提 | 说明 |
+|---|---|---|---|
+| `failed` | `true` | **允许** | 唯一默认允许的组合 |
+| `failed` | `false` | 拒绝 | 业务失败且不可自动重试 |
+| `uncertain` | 任意 | **拒绝** | 必须先核实原操作未生效；**不得**因 `retryable` 而放行 |
+| `succeeded` | 任意 | 拒绝 | 已生效 |
+| `skipped` | 任意 | 拒绝 | 批次内重复订单，不默认重提 |
+| `not_executed` | 任意 | 拒绝 | 循环未到达，需重新发起新批次 |
+
+**不确定提交结果的保护不可绕过**：`COMMIT_OUTCOME_UNKNOWN` 与
+`ITEM_PERSISTENCE_UNKNOWN` 一律不可自动重提。换新 `batch_key`、指定子集、
+重复点击都不能绕过——这三条路径必须走同一条判定。
+
+#### 请求校验
+
+| 情况 | 响应 |
+|---|---|
+| 原 operation 不属于当前 workspace | 404（不泄露存在性） |
+| 无权限 | 403 |
+| 无可重提项 | 422 `NOTHING_TO_RETRY` |
+| `new_batch_key` 与原批次相同 | 422 `RETRY_REQUIRES_NEW_BATCH_KEY` |
+| `new_batch_key` 已被同 workspace 使用 | 409 `IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST` |
+| `item_ids` 中有不属于该 operation 的 id | 422 `ITEM_NOT_IN_OPERATION`（防跨租户 id 猜测） |
+| `item_ids` 指向不可重提的项 | 422 `ITEM_NOT_RETRYABLE`（含原因码） |
+
+#### 身份与关联
+
+- 每次重提创建**新的** child operation（新 `batch_id`），不复用父 operation；
+- `parent_operation_id` **只由服务端**写入，请求体不接受该字段；
+- 原 operation 与原 item 结果**不可覆盖**：重提只读它们；
+- 重提请求本身受批次级幂等保护——与首次执行共用 `open_operation` 的
+  fingerprint 校验，因此重复提交同一个 `new_batch_key` 不会产生第二个批次。
+
+#### 与父批次的关系
+
+child operation 记录自己的 `dimension` / `target_status` /
+`expected_current_status`，从父 operation 继承（重提是"同一个意图再试一次"），
+因此 fingerprint 只由 `new_batch_key` 与订单集合决定。
 
 ### 2.6 CSV 导出
 

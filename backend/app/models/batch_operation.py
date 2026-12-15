@@ -241,12 +241,19 @@ def fingerprint_request(
     target_status: str,
     expected_current_status: str | None,
     order_ids: list[UUID],
+    parent_operation_id: UUID | None = None,
 ) -> str:
     """Hash the parts of a request that change what actually executes.
 
     Actor, timestamp and trace id are deliberately excluded: two operators
     asking for the same change are the same request. Order ids keep their
     original order so a reordered batch is a different request.
+
+    A retry carries the operation it retries, so the parent is part of the
+    identity: reusing one ``new_batch_key`` against two different parents is two
+    different requests and must not replay. The parent is appended only when it
+    is present, which leaves every B3-A fingerprint (parent ``None``) byte for
+    byte unchanged.
     """
     import hashlib
 
@@ -257,6 +264,8 @@ def fingerprint_request(
         expected_current_status or "",
         ",".join(str(order_id) for order_id in order_ids),
     ]
+    if parent_operation_id is not None:
+        parts.append(f"parent:{parent_operation_id}")
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 

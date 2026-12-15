@@ -15,7 +15,7 @@ import csv
 import io
 from datetime import datetime  # noqa: TC003 - FastAPI resolves query annotations at runtime
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
@@ -37,6 +37,8 @@ from app.schemas.oms import (
     BatchOperationItemOut,
     BatchOperationListOut,
     BatchOperationOut,
+    BatchRetryIn,
+    BatchRetryOut,
     BatchStatusIn,
     BatchStatusItemOut,
     BatchStatusOut,
@@ -804,4 +806,161 @@ async def list_batch_operation_items(
         page=page,
         page_size=page_size,
         items=[_item_out(row) for row in rows],
+    )
+
+
+@router.post(
+    "/batch-operations/{operation_id}/retry-failed",
+    response_model=BatchRetryOut,
+    status_code=status.HTTP_200_OK,
+    summary="Retry the failed items of a batch operation",
+)
+async def retry_failed_batch_operation(
+    operation_id: UUID,
+    body: BatchRetryIn,
+    session: DbSession,
+    principal: CurrentPrincipal,
+) -> BatchRetryOut:
+    """Re-run the items that failed in a way that is safe to repeat.
+
+    Only ``failed`` items whose ``retryable`` flag is true are eligible. An
+    ``uncertain`` outcome is refused outright: the original attempt may or may
+    not have committed, so it has to be verified before anything runs again. The
+    same holds for a fresh ``new_batch_key`` or an explicit item list — they are
+    all judged by :func:`batch_operation_service.retry_refusal`, so no path can
+    talk its way past an unknown commit result.
+
+    The retry is a **new** operation: it gets its own ``batch_id`` derived from
+    ``new_batch_key`` and records ``parent_operation_id``. The parent operation
+    and its items are only read, never rewritten, so the history of what actually
+    happened stays intact.
+    """
+    principal.require("oms.order.batch.status")
+
+    # Every refusal below happens before a single order transition runs.
+    try:
+        selection = await batch_operation_service.select_retryable(
+            session,
+            workspace_id=principal.workspace_id,
+            operation_id=operation_id,
+            item_ids=body.item_ids,
+        )
+    except batch_operation_service.RetrySelectionError as exc:
+        if exc.code == "OPERATION_NOT_FOUND":
+            # Same answer as a foreign operation: the caller cannot tell the
+            # difference between "missing" and "not yours".
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="batch operation not found",
+            ) from exc
+        code = exc.code.split(":", 1)[0]
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": code, "message": str(exc)},
+        ) from exc
+
+    parent = selection.parent
+
+    # A retry has to be its own request identity. Comparing the derived batch id
+    # rather than the raw string also catches a key that differs only in a way
+    # that normalises to the same batch.
+    if body.new_batch_key:
+        try:
+            order_batch_service.validate_batch_key(body.new_batch_key)
+        except order_batch_service.BatchKeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "INVALID_BATCH_KEY", "message": str(exc)},
+            ) from exc
+        if (
+            order_batch_service.derive_batch_id(
+                principal.workspace_id, body.new_batch_key
+            )
+            == parent.batch_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "code": "RETRY_REQUIRES_NEW_BATCH_KEY",
+                    "message": (
+                        "a retry must use a new batch key so its audit identity "
+                        "is not merged with the original attempt"
+                    ),
+                },
+            )
+
+    new_batch_key = body.new_batch_key or f"retry-{uuid4().hex}"
+    items = [
+        order_batch_service.BatchItemRequest(order_id=row.order_id)
+        for row in selection.retryable
+    ]
+    factory = async_sessionmaker(session.bind, expire_on_commit=False)
+
+    try:
+        result = await order_batch_service.transition_batch(
+            factory,
+            principal=principal,
+            items=items,
+            # A retry repeats the parent's intent, so the target comes from the
+            # parent rather than from the caller.
+            dimension=parent.dimension,
+            target_status=parent.target_status,
+            expected_current_status=parent.expected_current_status,
+            # The parent does not store a reason, so a retry does not invent one.
+            reason=None,
+            batch_key=new_batch_key,
+            trace_id=get_trace_id(),
+            parent_operation_id=parent.id,
+        )
+    except order_batch_service.BatchConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": order_batch_service.BatchConflictError.code,
+                "message": str(exc),
+                "batch_id": order_batch_service.derive_batch_id(
+                    principal.workspace_id, new_batch_key
+                ),
+            },
+        ) from exc
+
+    return BatchRetryOut(
+        batch_id=result.batch_id,
+        batch_key=result.batch_key,
+        batch_id_stable=result.batch_id_stable,
+        retry_safe=result.retry_safe,
+        total=result.total,
+        processed=result.processed,
+        succeeded=result.succeeded,
+        failed=result.failed,
+        uncertain=result.uncertain,
+        skipped=result.skipped,
+        aborted=result.aborted,
+        abort_reason=result.abort_reason.value if result.abort_reason else None,
+        items=[
+            BatchStatusItemOut(
+                order_id=i.order_id,
+                outcome=i.outcome.value,
+                from_status=i.from_status,
+                to_status=i.to_status,
+                history_id=i.history_id,
+                replayed=i.replayed,
+                error_code=i.error_code,
+                http_status=i.http_status,
+                detail=i.detail,
+                retryable=i.retryable,
+            )
+            for i in result.items
+        ],
+        idempotency=BatchIdempotencyOut(
+            per_item=True,
+            batch_response_cache=False,
+            retry_safe=result.retry_safe,
+            batch_id_stable=result.batch_id_stable,
+        ),
+        warnings=result.warnings,
+        operation_id=result.operation_id,
+        parent_operation_id=parent.id,
+        retried_from=parent.batch_id,
+        new_batch_key=new_batch_key,
     )

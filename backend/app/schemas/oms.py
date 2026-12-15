@@ -420,3 +420,48 @@ class BatchOperationItemListOut(BaseModel):
     page: int
     page_size: int
     items: list[BatchOperationItemOut]
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1-B3-B: retrying failed items
+# --------------------------------------------------------------------------- #
+
+
+class BatchRetryIn(BaseModel):
+    """Request body for retrying the failed items of one operation.
+
+    ``parent_operation_id`` is deliberately absent: it is taken from the path and
+    written by the server, so a client cannot graft a retry onto an operation it
+    does not own.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    new_batch_key: str | None = Field(
+        default=None,
+        max_length=128,
+        description=(
+            "Must differ from the parent's key. Generated server-side as "
+            "retry-<uuid> when omitted."
+        ),
+    )
+    item_ids: list[UUID] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description="Retry only these items; must all belong to the operation.",
+    )
+
+
+class BatchRetryOut(BatchStatusOut):
+    """The retry result: a batch response plus the chain it belongs to.
+
+    Extending ``BatchStatusOut`` keeps the per-item shape identical to B2, so a
+    caller needs no second parser; ``operation_id`` and ``parent_operation_id``
+    are additive optional fields.
+    """
+
+    operation_id: UUID | None = None
+    parent_operation_id: UUID
+    retried_from: str
+    new_batch_key: str
