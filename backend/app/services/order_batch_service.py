@@ -28,7 +28,7 @@ from app.core.principal import (
     PermissionDeniedError as PrincipalPermissionDeniedError,
     Principal,
 )
-from app.services import order_status_service
+from app.services import batch_operation_service, order_status_service
 from app.services.order_status_service import OrderStatusError
 
 if TYPE_CHECKING:
@@ -57,6 +57,12 @@ class BatchKeyError(ValueError):
     """``batch_key`` failed validation."""
 
     code = "INVALID_BATCH_KEY"
+
+
+class BatchConflictError(RuntimeError):
+    """The batch id is already used with different content, or is still running."""
+
+    code = "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"
 
 
 class BatchItemOutcome(StrEnum):
@@ -187,6 +193,7 @@ async def transition_batch(
     metadata: dict[str, Any] | None = None,
     batch_key: str | None = None,
     trace_id: str | None = None,
+    record: bool = False,
 ) -> BatchResult:
     """Apply one transition to many orders.
 
@@ -223,6 +230,24 @@ async def transition_batch(
         result.warnings.append("NO_IDEMPOTENCY_KEY")
 
     seen: set[UUID] = set()
+
+    # Persist the operation before executing anything so the result is
+    # queryable even if the caller never receives the response.
+    _item_ids: dict[UUID, UUID] = {}
+    if record:
+        try:
+            _operation_id, _item_ids = await batch_operation_service.open_operation(
+                session_factory,
+                principal=principal,
+                batch_id=batch_id,
+                items=[(i.order_id, i.idempotency_key) for i in items],
+                dimension=dimension,
+                target_status=target_status,
+                expected_current_status=expected_current_status,
+                trace_id=trace_id,
+            )
+        except batch_operation_service.OperationRecordError as exc:
+            raise BatchConflictError(str(exc)) from exc
 
     for item in items:
         if item.order_id in seen:

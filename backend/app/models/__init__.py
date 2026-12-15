@@ -44,6 +44,7 @@ from app.models.b2b_credit import (
 from app.models.b2b_finance import B2BInvoice, B2BReceipt, B2BReceivableEntry
 from app.models.b2b_fulfillment import B2BFulfillment, B2BFulfillmentItem
 from app.models.b2b_leads import B2BLead
+from app.models.batch_operation import BatchOperation, BatchOperationItem
 from app.models.b2b_sales import B2BRFQ, B2BContract, B2BQuote, B2BQuoteItem, B2BRFQItem
 from app.models.business_alert import BusinessAlert
 from app.models.connector import BusinessRecommendation, ConnectorRun

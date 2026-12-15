@@ -1,0 +1,246 @@
+"""Persist batch operations so their results can be queried later.
+
+The B2 execution loop already owns the per-item transaction; this module only
+adds the bookkeeping rows around it. The critical ordering is:
+
+1. create the operation and all item rows (``pending``) in one transaction;
+2. for each item, run the real transition and update that item's row **inside
+   the same session** before committing, so the order change, its audit row, its
+   operation log, its outbox event and the item result land together;
+3. business failures are recorded afterwards in their own transaction, because
+   the failed item's session was rolled back;
+4. refresh the parent counters once at the end.
+
+The batch stays non-atomic: item two may be committed while item three fails.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+from sqlalchemy import select, update
+
+from app.models.batch_operation import (
+    BatchOperation,
+    BatchOperationItem,
+    count_outcomes,
+    fingerprint_request,
+    redact_detail,
+)
+
+if TYPE_CHECKING:
+    from uuid import UUID
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from app.core.principal import Principal
+
+logger = logging.getLogger(__name__)
+
+OPERATION_TYPE = "order_status_transition"
+
+
+class OperationRecordError(RuntimeError):
+    """The operation row could not be created or updated."""
+
+
+async def open_operation(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    principal: Principal,
+    batch_id: str,
+    items: list[tuple[UUID, str | None]],
+    dimension: str,
+    target_status: str,
+    expected_current_status: str | None,
+    trace_id: str | None,
+) -> tuple[UUID, dict[UUID, UUID]]:
+    """Create the operation plus one pending row per order.
+
+    Returns the operation id and a map from order id to item id so the execution
+    loop can update the row it already created.
+    """
+    fingerprint = fingerprint_request(
+        operation_type=OPERATION_TYPE,
+        dimension=dimension,
+        target_status=target_status,
+        expected_current_status=expected_current_status,
+        order_ids=[order_id for order_id, _ in items],
+    )
+
+    async with session_factory() as session:
+        existing = (
+            await session.execute(
+                select(BatchOperation).where(
+                    BatchOperation.workspace_id == principal.workspace_id,
+                    BatchOperation.batch_id == batch_id,
+                )
+            )
+        ).scalars().first()
+
+        if existing is not None:
+            if existing.request_fingerprint != fingerprint:
+                raise OperationRecordError(
+                    "batch id was already used for a different request"
+                )
+            if existing.status == "running":
+                raise OperationRecordError("this batch is already running")
+            # Same id and same request: hand back the stored operation.
+            item_ids = await _load_item_ids(session, existing.id)
+            return existing.id, item_ids
+
+        operation = BatchOperation(
+            workspace_id=principal.workspace_id,
+            batch_id=batch_id,
+            request_fingerprint=fingerprint,
+            operation_type=OPERATION_TYPE,
+            dimension=dimension,
+            target_status=target_status,
+            expected_current_status=expected_current_status,
+            actor_id=principal.actor_id,
+            actor_type=principal.actor_type.value,
+            source=principal.audit_source,
+            status="running",
+            total=len(items),
+            trace_id=trace_id,
+        )
+        session.add(operation)
+        await session.flush()
+
+        item_ids: dict[UUID, UUID] = {}
+        for order_id, _ in items:
+            row = BatchOperationItem(
+                workspace_id=principal.workspace_id,
+                operation_id=operation.id,
+                order_id=order_id,
+                outcome="pending",
+            )
+            session.add(row)
+            await session.flush()
+            item_ids[order_id] = row.id
+
+        await session.commit()
+        return operation.id, item_ids
+
+
+async def _load_item_ids(session: AsyncSession, operation_id: UUID) -> dict[UUID, UUID]:
+    rows = (
+        await session.execute(
+            select(BatchOperationItem.order_id, BatchOperationItem.id).where(
+                BatchOperationItem.operation_id == operation_id
+            )
+        )
+    ).all()
+    return dict(rows)
+
+
+async def mark_item_in_session(
+    session: AsyncSession,
+    item_id: UUID,
+    *,
+    outcome: str,
+    from_status: str | None = None,
+    to_status: str | None = None,
+    history_id: UUID | None = None,
+    replayed: bool = False,
+    idempotency_key: str | None = None,
+) -> None:
+    """Update the item inside the caller's transaction.
+
+    Called after a successful transition but before its commit, so the item row
+    cannot diverge from the order change it describes.
+    """
+    await session.execute(
+        update(BatchOperationItem)
+        .where(BatchOperationItem.id == item_id)
+        .values(
+            outcome=outcome,
+            from_status=from_status,
+            to_status=to_status,
+            history_id=history_id,
+            replayed=replayed,
+            idempotency_key=idempotency_key,
+        )
+    )
+
+
+async def mark_item(
+    session_factory: async_sessionmaker[AsyncSession],
+    item_id: UUID,
+    *,
+    outcome: str,
+    error_code: str | None = None,
+    http_status: int | None = None,
+    detail: str | None = None,
+    retryable: bool = False,
+    idempotency_key: str | None = None,
+) -> None:
+    """Update an item in its own transaction (used after a rollback)."""
+    async with session_factory() as session:
+        await session.execute(
+            update(BatchOperationItem)
+            .where(BatchOperationItem.id == item_id)
+            .values(
+                outcome=outcome,
+                error_code=error_code,
+                http_status=http_status,
+                detail=redact_detail(detail),
+                retryable=retryable,
+                idempotency_key=idempotency_key,
+            )
+        )
+        await session.commit()
+
+
+async def mark_remaining_not_executed(
+    session_factory: async_sessionmaker[AsyncSession],
+    item_ids: list[UUID],
+) -> None:
+    """Close out items the loop never reached after an abort."""
+    if not item_ids:
+        return
+    async with session_factory() as session:
+        await session.execute(
+            update(BatchOperationItem)
+            .where(BatchOperationItem.id.in_(item_ids))
+            .values(outcome="not_executed")
+        )
+        await session.commit()
+
+
+async def close_operation(
+    session_factory: async_sessionmaker[AsyncSession],
+    operation_id: UUID,
+    *,
+    status: str,
+    abort_reason: str | None = None,
+) -> None:
+    """Recompute the counters from the item rows and finish the operation."""
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                select(BatchOperationItem.outcome).where(
+                    BatchOperationItem.operation_id == operation_id
+                )
+            )
+        ).scalars().all()
+
+        counts = count_outcomes(list(rows))
+        processed = sum(counts.values())
+
+        await session.execute(
+            update(BatchOperation)
+            .where(BatchOperation.id == operation_id)
+            .values(
+                status=status,
+                abort_reason=abort_reason,
+                processed=processed,
+                succeeded=counts["succeeded"],
+                failed=counts["failed"],
+                uncertain=counts["uncertain"],
+                skipped=counts["skipped"],
+                not_executed=counts["not_executed"],
+            )
+        )
+        await session.commit()
