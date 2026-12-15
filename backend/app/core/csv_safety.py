@@ -22,18 +22,11 @@ from __future__ import annotations
 
 import csv
 import io
+import unicodedata
 from typing import Any, Final
 
 #: Characters that make a spreadsheet treat the cell as a formula.
 FORMULA_LEADERS: Final[frozenset[str]] = frozenset({"=", "+", "-", "@"})
-
-#: Characters a spreadsheet strips or interprets before the formula leader. A
-#: cell starting with one of these is neutralised even when nothing follows it,
-#: because the boundary between "padding" and "formula" is exactly what varies
-#: between spreadsheet versions.
-TRIM_PREFIXES: Final[frozenset[str]] = frozenset(
-    {" ", "\t", "\r", "\n", "\v", "\f", "\x00"}
-)
 
 #: The character that turns a formula into literal text.
 NEUTRALISER: Final[str] = "'"
@@ -45,13 +38,42 @@ UTF8_BOM: Final[bytes] = b"\xef\xbb\xbf"
 #: Line terminator. CRLF is what RFC 4180 specifies and what Excel expects.
 LINE_TERMINATOR: Final[str] = "\r\n"
 
+#: Unicode general categories a spreadsheet may strip before parsing. ``Cc`` is
+#: the control block (TAB, CR, LF, NUL); ``Cf`` is formatting (zero-width space,
+#: BOM). ``str.isspace`` covers the rest: NBSP, the EN QUAD family, the line and
+#: paragraph separators, the ideographic space.
+_IGNORABLE_CATEGORIES: Final[frozenset[str]] = frozenset({"Cc", "Cf"})
+
+
+def _is_ignorable(ch: str) -> bool:
+    """True for a character a spreadsheet may skip before the formula leader.
+
+    Only characters that carry no visible width qualify. A leading ``-`` is not
+    ignorable, it *is* a leader, so a negative number is still neutralised.
+    """
+    if ch.isspace():
+        return True
+    return unicodedata.category(ch) in _IGNORABLE_CATEGORIES
+
+
+def _first_meaningful(text: str) -> str:
+    """The first character a spreadsheet would see, or ``""`` if none."""
+    for ch in text:
+        if not _is_ignorable(ch):
+            return ch
+    return ""
+
 
 def sanitize_cell(value: Any) -> str:
     """Render one cell so a spreadsheet cannot execute it.
 
-    ``None`` becomes an empty cell; everything else is stringified. A value whose
-    first meaningful character is a formula leader, or whose first character is a
-    trimming prefix, is prefixed with an apostrophe.
+    ``None`` becomes an empty cell; everything else is stringified. A cell is
+    prefixed with an apostrophe when its first *visible* character is a formula
+    leader — which is what makes ``" =1+1"``, ``"\\t=1+1"`` and ``"\\u00a0=1+1"``
+    as dangerous as a bare ``"=1+1"``.
+
+    Padding that leads to ordinary text is left alone: ``"\\thello"`` is not a
+    formula, and prefixing it would corrupt a legitimate value.
 
     Only the exported representation changes. The database value is never
     rewritten, so an operator can still see the original text once the cell is
@@ -62,14 +84,7 @@ def sanitize_cell(value: Any) -> str:
     text = str(value)
     if not text:
         return ""
-
-    if text[0] in TRIM_PREFIXES:
-        return NEUTRALISER + text
-
-    index = 0
-    while index < len(text) and text[index] in TRIM_PREFIXES:
-        index += 1
-    if index < len(text) and text[index] in FORMULA_LEADERS:
+    if _first_meaningful(text) in FORMULA_LEADERS:
         return NEUTRALISER + text
     return text
 

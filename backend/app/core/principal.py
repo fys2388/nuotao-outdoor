@@ -71,14 +71,18 @@ _OPERATOR_PERMISSIONS: frozenset[str] = frozenset(
     }
 )
 
-#: Export is granted to human operators only. A machine identity already reads
-#: these rows through the API, so handing it a file-shaped copy adds no
-#: capability while making "who took this data out" harder to answer.
-_HUMAN_OPERATOR_PERMISSIONS: frozenset[str] = _OPERATOR_PERMISSIONS | frozenset(
+#: Export follows the role scope the existing order export already uses.
+#: ``export_unified_orders`` guards on ``require_role("operator")``, which admits
+#: exactly ``admin`` and ``operator``; ``operations`` is refused there today. So
+#: the batch export grants the new permission to those two roles only, and
+#: ``operations`` keeps the read path it already had. Granting it to
+#: ``operations`` would have widened who can take data out of the system, which
+#: is not what this phase was authorised to do.
+_OPERATOR_WITH_EXPORT: frozenset[str] = _OPERATOR_PERMISSIONS | frozenset(
     {PERM_OMS_EXPORT}
 )
 
-_ADMIN_PERMISSIONS: frozenset[str] = _HUMAN_OPERATOR_PERMISSIONS | frozenset(
+_ADMIN_PERMISSIONS: frozenset[str] = _OPERATOR_WITH_EXPORT | frozenset(
     {
         PERM_OMS_RECOVER_FAILED,
         PERM_OMS_MANUAL_OVERRIDE,
@@ -92,8 +96,8 @@ _ADMIN_PERMISSIONS: frozenset[str] = _HUMAN_OPERATOR_PERMISSIONS | frozenset(
 #: strips regardless of what is listed here.
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "admin": _ADMIN_PERMISSIONS,
-    "operations": _HUMAN_OPERATOR_PERMISSIONS,
-    "operator": _HUMAN_OPERATOR_PERMISSIONS,
+    "operations": _OPERATOR_PERMISSIONS,
+    "operator": _OPERATOR_WITH_EXPORT,
     "system": _OPERATOR_PERMISSIONS,
     "integration": _OPERATOR_PERMISSIONS,
     "viewer": frozenset({PERM_OMS_STATUS_READ}),

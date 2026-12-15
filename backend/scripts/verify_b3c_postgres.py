@@ -225,18 +225,27 @@ async def main() -> int:
             batch_operation_service.MAX_EXPORT_ROWS == 10_000,
             "the export ceiling is not 10,000",
         )
-        for role in ("admin", "operations", "operator"):
+        for role in ("admin", "operator"):
             check(
                 PERM_OMS_BATCH_STATUS in ROLE_PERMISSIONS[role]
                 and PERM_OMS_EXPORT in ROLE_PERMISSIONS[role],
                 f"{role} does not hold both export permissions",
             )
-        for role in ("viewer", "system", "integration"):
+        # The existing order export guards on require_role("operator"), so
+        # operations was never allowed to export and must not gain it here.
+        for role in ("operations", "viewer", "system", "integration"):
             check(
                 PERM_OMS_EXPORT not in ROLE_PERMISSIONS[role],
                 f"{role} must not hold the export permission",
             )
-        print("[verify] export permissions = ok")
+        holders = {
+            role for role, perms in ROLE_PERMISSIONS.items() if PERM_OMS_EXPORT in perms
+        }
+        check(
+            holders == {"admin", "operator"},
+            f"export holders are {sorted(holders)}, expected admin and operator",
+        )
+        print(f"[verify] export permissions = ok (holders={sorted(holders)})")
 
         factory = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -307,7 +316,43 @@ async def main() -> int:
                 "the cell still starts with a formula leader",
             )
 
-        # --- 3. no internal identifier reached the file ------------------- #
+        # --- 3. every text column is sanitised, including Unicode padding -- #
+        #
+        # The review asked for evidence that sanitisation belongs to the writer
+        # rather than to one column, and that non-ASCII padding is covered too.
+        hostile_row = ("=1", "=2", "=3", "=4", "=5", 200, "true", "false", "=9")
+        row_buffer = io.StringIO()
+        csv_safety.write_row(row_buffer, hostile_row)
+        row_cells = next(
+            csv.reader(io.StringIO(row_buffer.getvalue(), newline=""))
+        )
+        print(f"[verify] sanitised row = {row_cells}")
+        check(
+            row_cells[:5] == ["'=1", "'=2", "'=3", "'=4", "'=5"],
+            "a string column was not sanitised",
+        )
+        check(row_cells[5] == "200", "the numeric column was altered")
+        check(row_cells[8] == "'=9", "the timestamp column was not sanitised")
+
+        unicode_probe = "\u00a0=1+1"
+        unicode_result = csv_safety.sanitize_cell(unicode_probe)
+        print(f"[verify] unicode leading space = {unicode_result!r}")
+        check(
+            unicode_result.startswith("'"),
+            "a Unicode leading space before a formula was not neutralised",
+        )
+        for probe in ("\u3000=1+1", "\u2028=1+1", "\ufeff=1+1", "\u200b=1+1"):
+            check(
+                csv_safety.sanitize_cell(probe).startswith("'"),
+                f"{probe!r} was not neutralised",
+            )
+        check(
+            csv_safety.sanitize_cell("\u00a0hello") == "\u00a0hello",
+            "Unicode padding before ordinary text was corrupted",
+        )
+        print("[verify] unicode padding matrix = ok")
+
+        # --- 4. no internal identifier reached the file ------------------- #
         body = buffer.getvalue()
         for forbidden in (
             "e" * 64,          # request_fingerprint
@@ -318,7 +363,7 @@ async def main() -> int:
             check(forbidden not in body, f"{forbidden!r} leaked into the export")
         print("[verify] no fingerprint, batch id, detail or DSN in the file = ok")
 
-        # --- 4. the ceiling refuses before streaming ---------------------- #
+        # --- 5. the ceiling refuses before streaming ---------------------- #
         original = batch_operation_service.MAX_EXPORT_ROWS
         batch_operation_service.MAX_EXPORT_ROWS = rows - 1
         try:
@@ -335,7 +380,7 @@ async def main() -> int:
         finally:
             batch_operation_service.MAX_EXPORT_ROWS = original
 
-        # --- 5. workspace isolation --------------------------------------- #
+        # --- 6. workspace isolation --------------------------------------- #
         async with factory() as session:
             foreign = await batch_operation_service.count_export_items(
                 session, workspace_id=uuid4(), operation_id=operation_id
@@ -343,7 +388,7 @@ async def main() -> int:
         print(f"[verify] rows visible from another workspace = {foreign}")
         check(foreign == 0, "another workspace could count this operation's items")
 
-        # --- 6. an aborted operation is still exportable ------------------ #
+        # --- 7. an aborted operation is still exportable ------------------ #
         aborted_id, _ = await _seed_operation(factory, rows=2, status="aborted")
         async with factory() as session:
             operation = await batch_operation_service.get_operation(

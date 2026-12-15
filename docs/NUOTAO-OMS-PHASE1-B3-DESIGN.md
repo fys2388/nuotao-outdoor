@@ -323,7 +323,21 @@ PERM_OMS_BATCH_STATUS  AND  PERM_OMS_EXPORT
 ```
 
 （`oms.order.export`，B3-C 新增）。缺任一返回 403；未知或跨 workspace
-operation 返回 404。`system` / `integration` 等机器身份**不持有**导出权限。
+operation 返回 404。
+
+**授予范围与既有导出端点一致**：`admin` 与 `operator`。
+
+既有订单导出 `GET /api/v1/oms/orders/export` 使用
+`require_role("operator")`，该实现放行 `admin`，其余角色必须精确匹配
+`operator` —— 因此 `operations` 原本**不能**导出。本阶段不扩大这一范围：
+
+| 角色 | `PERM_OMS_EXPORT` |
+|---|---|
+| `admin` | ✓ |
+| `operator` | ✓ |
+| `operations` | ✗（既有导出端点同样 403） |
+| `viewer` | ✗ |
+| `system` / `integration` | ✗（机器身份不获得文件导出） |
 
 #### 响应头
 

@@ -313,27 +313,48 @@ def test_export_needs_both_permissions(api_as, make_order, seed_operation):
 
     A viewer has the read permission the batch queries need but not export; a
     machine identity can read the same rows through the API but is not given the
-    export permission, so neither role can produce the file.
+    export permission; and ``operations`` was never allowed to export — the
+    existing order export guards on ``require_role("operator")``, which admits
+    admin and operator only. None of them can produce the file.
     """
     operation_id = seed_operation(items=[{"order_id": make_order()}])
 
     assert api_as("viewer").get(_export_url(operation_id)).status_code == 403
     assert api_as("system").get(_export_url(operation_id)).status_code == 403
     assert api_as("integration").get(_export_url(operation_id)).status_code == 403
+    assert api_as("operations").get(_export_url(operation_id)).status_code == 403
 
-    # The human operator roles hold both.
-    assert api_as("operations").get(_export_url(operation_id)).status_code == 200
+    # The two roles the existing export already trusts hold both permissions.
+    assert api_as("operator").get(_export_url(operation_id)).status_code == 200
     assert api_as("admin").get(_export_url(operation_id)).status_code == 200
 
 
 def test_permission_sets_are_what_the_export_assumes():
-    """C-04, statically: the role table backs the endpoint's two requirements."""
-    for role in ("admin", "operations", "operator"):
+    """C-04, statically: the role table backs the endpoint's two requirements.
+
+    Export is granted to exactly ``admin`` and ``operator`` — the same two roles
+    ``require_role("operator")`` admits on the existing order export — so this
+    phase did not widen who can take data out of the system.
+    """
+    for role in ("admin", "operator"):
         assert PERM_OMS_BATCH_STATUS in ROLE_PERMISSIONS[role]
         assert PERM_OMS_EXPORT in ROLE_PERMISSIONS[role]
 
-    for role in ("viewer", "system", "integration"):
+    for role in ("operations", "viewer", "system", "integration"):
         assert PERM_OMS_EXPORT not in ROLE_PERMISSIONS[role]
+
+
+def test_no_role_inherits_export_implicitly():
+    """C-04: the grant is explicit, not a side effect of another permission."""
+    holders = {
+        role for role, perms in ROLE_PERMISSIONS.items() if PERM_OMS_EXPORT in perms
+    }
+    assert holders == {"admin", "operator"}
+
+    # Every holder still needs the batch read permission; export never stands
+    # alone, which is what makes the endpoint's AND meaningful.
+    for role in holders:
+        assert PERM_OMS_BATCH_STATUS in ROLE_PERMISSIONS[role]
 
 
 # --------------------------------------------------------------------------- #
@@ -414,7 +435,9 @@ def test_export_order_is_deterministic(api_as, make_order, seed_operation):
 # --------------------------------------------------------------------------- #
 
 #: Input → what the cell must look like after sanitisation. Every dangerous
-#: prefix is covered, including the ones a spreadsheet trims before parsing.
+#: prefix is covered, including the ones a spreadsheet trims before parsing:
+#: ASCII whitespace, control characters, and the Unicode spaces that ``isspace``
+#: reports but an ASCII-only check would miss.
 FORMULA_CASES = [
     ("=1+1", "'=1+1"),
     ("+1+1", "'+1+1"),
@@ -424,7 +447,22 @@ FORMULA_CASES = [
     ("\t=1+1", "'\t=1+1"),
     ("\r=1+1", "'\r=1+1"),
     ("\n=1+1", "'\n=1+1"),
-    ("\tSUM(A1)", "'\tSUM(A1)"),
+    ("\x00=1+1", "'\x00=1+1"),
+    # Unicode whitespace and formatting characters.
+    ("\u00a0=1+1", "'\u00a0=1+1"),
+    ("\u2000=1+1", "'\u2000=1+1"),
+    ("\u2003=1+1", "'\u2003=1+1"),
+    ("\u2028=1+1", "'\u2028=1+1"),
+    ("\u2029=1+1", "'\u2029=1+1"),
+    ("\u202f=1+1", "'\u202f=1+1"),
+    ("\u205f=1+1", "'\u205f=1+1"),
+    ("\u3000=1+1", "'\u3000=1+1"),
+    ("\ufeff=1+1", "'\ufeff=1+1"),
+    ("\u200b=1+1", "'\u200b=1+1"),
+    # Padding that leads to ordinary text is not a formula.
+    ("\tSUM(A1)", "\tSUM(A1)"),
+    (" hello", " hello"),
+    ("\u00a0hello", "\u00a0hello"),
     ("plain text", "plain text"),
     ("", ""),
 ]
@@ -462,6 +500,96 @@ def test_export_neutralises_a_formula_in_a_stored_field(
     cell = rows[1][4]
     assert cell.startswith("'=")
     assert not cell.startswith("=")
+
+
+def test_write_row_sanitises_every_cell_position():
+    """C-10: sanitisation is a property of the writer, not of one column.
+
+    Every string position in a row is neutralised and the typed positions are
+    left alone, so there is no column a caller could add later without inheriting
+    the protection.
+    """
+    row = (
+        "=a",
+        "=b",
+        "=c",
+        "=d",
+        "=e",
+        409,
+        "true",
+        "false",
+        "=ts",
+    )
+    buffer = io.StringIO()
+    csv_safety.write_row(buffer, row)
+    parsed = next(csv.reader(io.StringIO(buffer.getvalue(), newline="")))
+
+    assert parsed[:5] == ["'=a", "'=b", "'=c", "'=d", "'=e"]
+    assert parsed[5] == "409"
+    assert parsed[6] == "true"
+    assert parsed[7] == "false"
+    assert parsed[8] == "'=ts"
+
+
+class _HostileItem:
+    """An item whose every field looks like a formula.
+
+    The real table constrains ``outcome`` and ``from_status`` to an enum, so this
+    object exists to prove the export path sanitises those columns too — if a
+    future writer stores an unexpected string there, the output is still inert.
+    """
+
+    order_id = "=order"
+    outcome = "=outcome"
+    from_status = "=from"
+    to_status = "=to"
+    error_code = "=code"
+    http_status = 500
+    replayed = True
+    retryable = False
+    created_at = None
+
+
+def test_every_text_column_of_an_item_is_sanitised():
+    """C-10: the export row builder feeds all nine columns through the writer.
+
+    This is the evidence the review asked for: not that ``error_code`` is safe,
+    but that the only path from an item to a CSV cell runs through
+    :func:`csv_safety.write_row`, which sanitises each cell.
+    """
+    from app.api.v1.endpoints.oms import _export_item_cells
+
+    cells = _export_item_cells(_HostileItem())
+    assert len(cells) == len(EXPECTED_HEADER)
+
+    buffer = io.StringIO()
+    csv_safety.write_row(buffer, cells)
+    parsed = next(csv.reader(io.StringIO(buffer.getvalue(), newline="")))
+
+    # Positions 0-4 are the string columns the review listed, plus the
+    # timestamp column, which is also rendered as text.
+    for index in (0, 1, 2, 3, 4):
+        assert parsed[index].startswith("'"), f"column {index} was not sanitised"
+        assert not parsed[index].startswith("=")
+
+    assert parsed[5] == "500"
+    assert parsed[6] == "true"
+    assert parsed[7] == "false"
+    assert parsed[8] == ""
+
+
+def test_created_at_column_is_text_and_therefore_sanitised():
+    """C-10: ``created_at`` is emitted as a string, so it is covered too."""
+    from app.api.v1.endpoints.oms import _export_timestamp
+
+    value = datetime(2026, 12, 15, 15, 30, tzinfo=UTC)
+    assert _export_timestamp(value) == "2026-12-15T15:30:00Z"
+
+    # A hostile value is neutralised on the way out, same as any other text.
+    buffer = io.StringIO()
+    csv_safety.write_row(buffer, ("=2026-12-15",))
+    parsed = next(csv.reader(io.StringIO(buffer.getvalue(), newline="")))
+    assert parsed[0] == "'=2026-12-15"
 
 
 # --------------------------------------------------------------------------- #
