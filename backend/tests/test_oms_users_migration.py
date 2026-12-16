@@ -150,6 +150,32 @@ def test_downgrade_never_infers_ownership_from_the_row_count():
     assert source.index("_table_comment(bind)") < drop_at
 
 
+def test_downgrade_locks_the_table_before_counting_rows():
+    """Source review A: no window between the safety checks and the drop.
+
+    ``SELECT count(*)`` only takes ACCESS SHARE, so a concurrent INSERT could
+    commit between the count and ``DROP TABLE`` and the account would be deleted
+    unseen. The exclusive lock has to come first.
+    """
+    source = MIGRATION.read_text(encoding="utf-8")
+    downgrade_body = source[source.index("def downgrade()") :]
+    lock_at = downgrade_body.index("_lock_table_for_drop(bind)")
+    count_at = downgrade_body.index("_row_count(bind)")
+    drop_at = downgrade_body.index("op.drop_table(TABLE)")
+    assert lock_at < count_at < drop_at
+    assert "IN ACCESS EXCLUSIVE MODE" in source
+
+
+def test_owner_marker_is_written_only_when_this_revision_creates_the_table():
+    """The marker is durable evidence, so it must not be set on a foreign table."""
+    source = MIGRATION.read_text(encoding="utf-8")
+    upgrade_body = source[source.index("def upgrade()") : source.index("def _table_comment")]
+    # Every _mark_owner() call sits in a branch guarded by "table absent".
+    assert upgrade_body.count("_mark_owner()") == 2
+    assert upgrade_body.count("if not inspector.has_table(TABLE):") == 1
+    assert "is_offline_mode()" in upgrade_body
+
+
 # --------------------------------------------------------------------------- #
 # PostgreSQL checks                                                           #
 # --------------------------------------------------------------------------- #
@@ -323,6 +349,104 @@ def test_partial_mfa_columns_are_completed_without_touching_rows(tmp_path):
 
 
 @pg
+def test_a_create_all_table_keeps_its_rows_and_gains_the_mfa_index():
+    """T4: a table built from the model is completed, never rebuilt.
+
+    The database is a real one: upgraded to 0100, given a ``users`` table by
+    explicit SQL with one account, then upgraded to head.
+    """
+    name = "oms_test_users0101_t4"
+    db_url = asyncio.run(_recreate_database(name))
+    try:
+        assert _alembic(db_url, "upgrade", "0100").returncode == 0
+        _execute(
+            db_url,
+            "create table users ("
+            " id uuid primary key, username varchar(50) not null, email varchar(255),"
+            " full_name varchar(100), hashed_password varchar(255) not null,"
+            " role varchar(50) not null, is_active boolean not null,"
+            " last_login_at timestamptz, created_at timestamptz not null default now(),"
+            " updated_at timestamptz not null default now(),"
+            " mfa_enabled boolean not null, mfa_secret varchar(64),"
+            " mfa_backup_codes jsonb, mfa_enabled_at timestamptz)",
+            "create unique index ix_users_username on users (username)",
+            "create unique index ix_users_email on users (email)",
+            "insert into users (id, username, email, hashed_password, role, is_active,"
+            " mfa_enabled) values (gen_random_uuid(), 'legacy', 'legacy@example.com',"
+            " 'hash', 'admin', true, false)",
+        )
+
+        upgraded = _alembic(db_url, "upgrade", "head")
+        assert upgraded.returncode == 0, (upgraded.stdout or "") + (upgraded.stderr or "")
+
+        assert _scalar(db_url, "select username from users") == "legacy"
+        assert _scalar(db_url, "select count(*) from users") == 1
+        indexes = {
+            r["indexname"]
+            for r in _fetch(
+                db_url,
+                "select indexname from pg_indexes where schemaname='public' and tablename='users'",
+            )
+        }
+        assert MFA_INDEX in indexes
+        # A table this revision did not create must not be marked as its own.
+        assert _scalar(db_url, "select obj_description('public.users'::regclass, 'pg_class')") is None
+    finally:
+        asyncio.run(_recreate_database(name))
+
+
+@pg
+def test_a_table_that_predates_0068_does_not_get_duplicate_mfa_columns():
+    """T5: 0068 adds the columns, then 0101 must not add them a second time.
+
+    Built from a real database: upgraded to 0067, given a ``users`` table without
+    MFA columns, then upgraded through 0068 to head.
+    """
+    name = "oms_test_users0101_t5"
+    db_url = asyncio.run(_recreate_database(name))
+    try:
+        assert _alembic(db_url, "upgrade", "0067").returncode == 0
+        _execute(
+            db_url,
+            "create table users ("
+            " id uuid primary key, username varchar(50) not null, email varchar(255),"
+            " full_name varchar(100), hashed_password varchar(255) not null,"
+            " role varchar(50) not null, is_active boolean not null,"
+            " last_login_at timestamptz, created_at timestamptz not null default now(),"
+            " updated_at timestamptz not null default now())",
+            "create unique index ix_users_username on users (username)",
+            "create unique index ix_users_email on users (email)",
+            "insert into users (id, username, email, hashed_password, role, is_active)"
+            " values (gen_random_uuid(), 'olduser', 'old@example.com', 'hash', 'admin', true)",
+        )
+
+        upgraded = _alembic(db_url, "upgrade", "head")
+        assert upgraded.returncode == 0, (upgraded.stdout or "") + (upgraded.stderr or "")
+
+        columns = [
+            r["column_name"]
+            for r in _fetch(
+                db_url,
+                "select column_name from information_schema.columns "
+                "where table_schema='public' and table_name='users' "
+                "order by ordinal_position",
+            )
+        ]
+        assert len(columns) == len(EXPECTED_COLUMNS), columns
+        assert tuple(sorted(columns)) == tuple(sorted(EXPECTED_COLUMNS))
+        assert _scalar(db_url, "select username from users") == "olduser"
+        assert (
+            _scalar(
+                db_url,
+                "select indexdef from pg_indexes where schemaname='public' and indexname='idx_users_mfa_enabled'",
+            )
+            is not None
+        )
+    finally:
+        asyncio.run(_recreate_database(name))
+
+
+@pg
 def test_downgrade_refuses_while_accounts_exist():
     """T9: credentials are not something a migration deletes."""
     db_url = asyncio.run(_recreate_database("oms_test_users0101_t9"))
@@ -338,8 +462,70 @@ def test_downgrade_refuses_while_accounts_exist():
         assert "refuses to drop" in ((result.stdout or "") + (result.stderr or ""))
         assert _scalar(db_url, "select to_regclass('public.users')") is not None
         assert _scalar(db_url, "select count(*) from users") == 1
+        # A refused downgrade must leave the bookkeeping where it was, or the
+        # next upgrade would think 0101 never ran.
+        assert _scalar(db_url, "select version_num from alembic_version") == "0101"
     finally:
         asyncio.run(_recreate_database("oms_test_users0101_t9"))
+
+
+@pg
+def test_concurrent_insert_is_not_dropped_unseen():
+    """Source review A: the check and the drop must not be separable.
+
+    A transaction holds an uncommitted INSERT on ``users`` while the downgrade
+    starts. With the exclusive lock the downgrade waits, then sees the committed
+    row and refuses. Without it, the count would read zero, and once the INSERT
+    committed the ``DROP TABLE`` would silently take the account with it.
+    """
+    import asyncpg
+
+    name = "oms_test_users0101_race"
+    db_url = asyncio.run(_recreate_database(name))
+    dsn = "postgresql://" + db_url.split("://", 1)[1]
+
+    async def scenario() -> tuple[int, bool, int, str]:
+        conn = await asyncpg.connect(dsn)
+        try:
+            await conn.execute("BEGIN")
+            await conn.execute(
+                "insert into users (id, username, hashed_password, role, is_active,"
+                " mfa_enabled) values (gen_random_uuid(), 'racing', 'hash', 'admin',"
+                " true, false)"
+            )
+            downgrade = asyncio.create_task(asyncio.to_thread(_alembic, db_url, "downgrade", "0100"))
+            # Give the downgrade time to reach the lock and block on it.
+            await asyncio.sleep(4)
+            assert not downgrade.done(), "downgrade finished while a writer held the table"
+            await conn.execute("COMMIT")
+
+            result = await downgrade
+            exists = await _scalar_async(dsn, "select to_regclass('public.users')")
+            rows = await _scalar_async(dsn, "select count(*) from users") or 0
+            revision = await _scalar_async(dsn, "select version_num from alembic_version")
+            return result.returncode, exists is not None, rows, revision
+        finally:
+            await conn.close()
+
+    try:
+        assert _alembic(db_url, "upgrade", "head").returncode == 0
+        returncode, exists, rows, revision = asyncio.run(scenario())
+        assert returncode != 0, "the downgrade must refuse once the row is committed"
+        assert exists, "users was dropped even though it held a committed account"
+        assert rows == 1
+        assert revision == "0101"
+    finally:
+        asyncio.run(_recreate_database(name))
+
+
+async def _scalar_async(dsn: str, sql: str):
+    import asyncpg
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        return await conn.fetchval(sql)
+    finally:
+        await conn.close()
 
 
 @pg
@@ -382,6 +568,31 @@ def test_offline_sql_contains_the_full_table_and_the_owner_marker():
         assert column in sql, column
     assert MFA_INDEX in sql
     assert OWNER_MARKER in sql
+
+
+@pg
+def test_a_partial_mfa_index_is_rejected():
+    """Source review: a partial index keeps the column list, so check indexdef.
+
+    ``CREATE INDEX ... ON users (mfa_enabled) WHERE ...`` has the same columns and
+    is not unique, so a column-only check would accept it as correct.
+    """
+    name = "oms_test_users0101_partialidx"
+    db_url = asyncio.run(_recreate_database(name))
+    try:
+        assert _alembic(db_url, "upgrade", "head").returncode == 0
+        _execute(
+            db_url,
+            "drop index idx_users_mfa_enabled",
+            "create index idx_users_mfa_enabled on users (mfa_enabled) where mfa_enabled = true",
+            "update alembic_version set version_num = '0100'",
+        )
+        result = _alembic(db_url, "upgrade", "head")
+        assert result.returncode != 0
+        output = (result.stdout or "") + (result.stderr or "")
+        assert "partial index" in output
+    finally:
+        asyncio.run(_recreate_database(name))
 
 
 @pg

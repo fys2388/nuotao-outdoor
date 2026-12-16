@@ -144,7 +144,7 @@ def _assert_column_ok(name: str, expected_type: sa.types.TypeEngine, expected_nu
         )
 
 
-def _assert_index_ok(actual: dict) -> None:
+def _assert_index_ok(actual: dict, definition: str | None) -> None:
     columns = [str(c) for c in actual.get("column_names") or []]
     if columns != ["mfa_enabled"]:
         raise RuntimeError(
@@ -155,6 +155,11 @@ def _assert_index_ok(actual: dict) -> None:
         raise RuntimeError(
             f"{MFA_INDEX} exists but is declared UNIQUE, expected a plain index. "
             "Review the index by hand before re-running."
+        )
+    # A partial index keeps the same column list, so only the definition shows it.
+    if definition and " WHERE " in definition.upper():
+        raise RuntimeError(
+            f"{MFA_INDEX} exists but is a partial index ({definition}). Expected a plain index over every row."
         )
 
 
@@ -192,14 +197,23 @@ def _reconcile_mfa_columns() -> None:
         _assert_column_ok(name, col_type, nullable, actual)
 
 
+def _index_definition(bind, name: str) -> str | None:
+    """Return ``pg_indexes.indexdef``, which is the only place a partial index shows."""
+    return bind.execute(
+        sa.text("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = :name"),
+        {"name": name},
+    ).scalar()
+
+
 def _reconcile_mfa_index() -> None:
-    inspector = sa.inspect(op.get_bind())
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
     existing = {i["name"]: i for i in inspector.get_indexes(TABLE)}
     actual = existing.get(MFA_INDEX)
     if actual is None:
         op.create_index(MFA_INDEX, TABLE, ["mfa_enabled"])
         return
-    _assert_index_ok(actual)
+    _assert_index_ok(actual, _index_definition(bind, MFA_INDEX))
 
 
 def upgrade() -> None:
@@ -230,6 +244,18 @@ def _row_count(bind) -> int:
     return int(bind.execute(sa.text(f"SELECT count(*) FROM {TABLE}")).scalar() or 0)
 
 
+def _lock_table_for_drop(bind) -> None:
+    """Serialize the safety checks with the drop.
+
+    ``SELECT count(*)`` only takes ACCESS SHARE, so a concurrent transaction can
+    still commit an INSERT between the count and ``DROP TABLE`` — the account
+    would be dropped without ever being seen. ACCESS EXCLUSIVE blocks every
+    reader and writer for the rest of the transaction, so the row count and the
+    ownership marker that the drop relies on cannot change after they are read.
+    """
+    bind.execute(sa.text(f"LOCK TABLE {TABLE} IN ACCESS EXCLUSIVE MODE"))
+
+
 def downgrade() -> None:
     if context.is_offline_mode():
         raise RuntimeError(
@@ -240,6 +266,8 @@ def downgrade() -> None:
     bind = op.get_bind()
     if not sa.inspect(bind).has_table(TABLE):
         return
+
+    _lock_table_for_drop(bind)
 
     rows = _row_count(bind)
     if rows:
