@@ -213,7 +213,7 @@ pg_restore --clean --if-exists --no-owner --dbname="$STAGING_DATABASE_URL" <dump
 # 1. 冻结写入（按运维既有流程）
 # 2. 备份 + 校验（§4.1）
 # 3. 记录执行前状态（运行预检脚本，留存输出）
-python backend/scripts/inspect_staging_users.py > pre_0101.json
+python backend/scripts/inspect_staging_users.py --json > pre_0101.json
 
 # 4. 确认 revision <= 0100
 alembic current
@@ -222,7 +222,7 @@ alembic current
 alembic upgrade head
 
 # 6. 记录执行后状态
-python backend/scripts/inspect_staging_users.py > post_0101.json
+python backend/scripts/inspect_staging_users.py --json > post_0101.json
 
 # 7. 应用冒烟：登录 + 管理员可读（见 §7）
 # 8. 解冻写入
@@ -284,7 +284,15 @@ python backend/scripts/inspect_staging_users.py > post_0101.json
 
 执行者必须提交：
 
-1. `pre_0101.json` 与 `post_0101.json`（预检脚本输出，含 revision、PG 版本、列、索引、行数、归属标记）；
+1. `pre_0101.json` 与 `post_0101.json`（预检脚本 `--json` 输出，含 revision、PG 版本、列、索引、行数、归属标记）。
+   **必须用标准 JSON parser 验证文件可解析**，而不是只检查文件已生成：
+
+   ```bash
+   python -c "import json,sys; json.load(open(sys.argv[1]))" pre_0101.json
+   ```
+
+   没有 `--json` 时输出是人读格式，重定向得到的不是 JSON——这正是必须显式传参的原因；
+   同时确认退出码与 JSON 的 `blocked` 一致，不一致视为预检结果异常。
 2. 备份文件路径、大小、`pg_restore --list` 前 50 行、迁移前后行数基线；
 3. `alembic current` 与 `alembic upgrade head` 的完整终端输出（含退出码）；
 4. 冒烟测试的命令与输出；

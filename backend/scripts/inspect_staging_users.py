@@ -46,6 +46,9 @@ OWNER_MARKER = "nuotao.migration_owner=0101"
 #: The revision that introduces the ownership marker. A marker on a database
 #: behind this revision cannot have been written by 0101.
 OWNER_REVISION = "0101"
+#: The revision staging must be at before 0101 is applied. The plan validates
+#: 0100 -> 0101, so any other baseline is not the database under test.
+EXPECTED_REVISION = "0100"
 
 #: name, PostgreSQL ``data_type``, ``character_maximum_length`` (None if n/a),
 #: nullable
@@ -132,19 +135,43 @@ def _warn(report: dict, code: str, detail: str) -> None:
 
 
 async def _read_revisions(conn, report: dict) -> None:
-    """Read every row, not ``LIMIT 1``: more than one row is itself a problem."""
+    """Read every row, and refuse to continue without a known baseline.
+
+    ``LIMIT 1`` would hide a second row. The schema is named explicitly because
+    ``alembic_version`` is also subject to ``search_path``: a schema holding its
+    own copy would otherwise be read instead of the real one.
+    """
     has = await conn.fetchval("select to_regclass($1)", f"{SCHEMA}.alembic_version")
     if has is None:
-        _warn(report, "no_alembic_version", "alembic_version is absent")
+        # Without a revision there is no way to prove the database is at the
+        # expected pre-migration baseline, so this cannot be a warning.
+        _block(
+            report,
+            "missing_revision_table",
+            f"{SCHEMA}.alembic_version is absent; the migration baseline is unknown.",
+        )
         return
-    rows = await conn.fetch("select version_num from alembic_version order by version_num")
+
+    rows = await conn.fetch(f"select version_num from {SCHEMA}.alembic_version order by version_num")
     revisions = [r["version_num"] for r in rows]
     report["alembic_revisions"] = revisions
-    if len(revisions) != 1:
+
+    if not revisions:
+        _block(report, "no_revision", f"{SCHEMA}.alembic_version holds no row.")
+    elif len(revisions) > 1:
         _block(
             report,
             "ambiguous_revision",
             f"alembic_version holds {len(revisions)} rows: {revisions}. A single head is expected.",
+        )
+    elif revisions[0] != EXPECTED_REVISION:
+        # Staging validates 0100 -> 0101. Any other starting point means this is
+        # not the database the plan describes.
+        _block(
+            report,
+            "unexpected_revision",
+            f"alembic is at {revisions[0]!r}, expected {EXPECTED_REVISION!r} "
+            "(the baseline this migration is validated from).",
         )
 
 
@@ -397,7 +424,7 @@ async def inspect(dsn: str) -> dict:
         )
         # Only count rows when the object really is a table.
         if report["users_relkind"] == RELOKIND_TABLE:
-            report["row_count"] = await conn.fetchval(f"select count(*) from {TABLE}")
+            report["row_count"] = await conn.fetchval(f"select count(*) from {SCHEMA}.{TABLE}")
         rows = report["row_count"]
 
         await _read_indexes(conn, report)

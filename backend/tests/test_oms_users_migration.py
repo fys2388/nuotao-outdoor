@@ -791,6 +791,103 @@ def test_an_owner_marker_that_predates_0101_is_rejected():
         asyncio.run(_recreate_database(db))
 
 
+@pg
+def test_revision_must_be_present_and_be_the_expected_baseline():
+    """P1-2: an unknown migration baseline must never read as "all clear".
+
+    The staging run validates 0100 -> 0101, so a database at any other revision
+    is not the database under test.
+    """
+    table = f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})"
+    cases = {
+        # name: (extra SQL, expected blocking code)
+        "missing": ([table], "missing_revision_table"),
+        "zero": (["create table alembic_version (version_num varchar(32) not null primary key)", table], "no_revision"),
+        "old": (
+            [
+                "create table alembic_version (version_num varchar(32) not null primary key)",
+                "insert into alembic_version values ('0099')",
+                table,
+            ],
+            "unexpected_revision",
+        ),
+    }
+
+    for name, (statements, code) in cases.items():
+        db = f"oms_test_users0101_rev_{name}"
+        asyncio.run(_recreate_database(db))
+        db_url = "postgresql://" + f"postgres:@127.0.0.1:53078/{db}"
+        try:
+            _execute(db_url, *statements)
+            report = _inspect(db_url)
+            assert report["blocked"] is True, name
+            assert code in [i["code"] for i in report["blocking"]], (
+                name,
+                report["blocking"],
+            )
+        finally:
+            asyncio.run(_recreate_database(db))
+
+    # And the correct baseline stays clean.
+    db = "oms_test_users0101_rev_ok"
+    db_url = _scratch(db)
+    try:
+        _execute(db_url, table)
+        report = _inspect(db_url)
+        assert report["blocked"] is False
+        assert report["alembic_revisions"] == ["0100"]
+    finally:
+        asyncio.run(_recreate_database(db))
+
+
+@pg
+def test_search_path_cannot_redirect_the_inspection():
+    """P1-1: a same-named table in another schema must not be read instead.
+
+    ``alembic_version`` and ``users`` were read without a schema qualifier, so a
+    database whose search_path puts another schema first could be inspected by
+    accident. The decoy disagrees with ``public`` on both, so reading it would
+    change the verdict.
+    """
+    db = "oms_test_users0101_shadow"
+    asyncio.run(_recreate_database(db))
+    dsn = "postgresql://" + f"postgres:@127.0.0.1:53078/{db}"
+    try:
+        _execute(
+            dsn,
+            "create schema shadow",
+            "create table shadow.alembic_version (version_num varchar(32) not null primary key)",
+            "insert into shadow.alembic_version values ('0099')",
+            "create table shadow.users (id uuid primary key)",
+            "create table alembic_version (version_num varchar(32) not null primary key)",
+            "insert into alembic_version values ('0100')",
+            f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
+        )
+        report = _inspect(dsn + "?options=-csearch_path%3Dshadow%2Cpublic")
+        assert report["blocked"] is False, report["blocking"]
+        assert report["alembic_revisions"] == ["0100"]
+        assert report["situation"] == "S-B"
+        # Reading the decoy would have reported a stale baseline and a table
+        # with only one column.
+        assert report["missing_core_columns"] == []
+    finally:
+        asyncio.run(_recreate_database(db))
+
+
+def test_no_sql_reads_a_table_without_a_schema():
+    """Every statement that names a table must name its schema."""
+    source = (BACKEND / "scripts" / "inspect_staging_users.py").read_text(encoding="utf-8")
+    lowered = source.lower()
+    for unqualified in (
+        "from alembic_version",
+        "from users",
+        "from {table}",
+    ):
+        assert unqualified not in lowered, unqualified
+    assert f"from {{schema}}.alembic_version" in lowered
+    assert f"from {{schema}}.{{table}}" in lowered
+
+
 def test_exit_codes_are_machine_readable():
     """Callers must branch on the exit code, not on the wording of the output."""
     inspector = _load_inspector()
@@ -811,7 +908,7 @@ def test_exit_codes_are_machine_readable():
 def test_inspection_script_reads_no_account_fields():
     """The pre-flight runs against staging, so it must not read account data."""
     source = (BACKEND / "scripts" / "inspect_staging_users.py").read_text(encoding="utf-8")
-    assert "select count(*) from {TABLE}" in source
+    assert "select count(*) from {SCHEMA}.{TABLE}" in source
     for column in ("username", "email", "hashed_password"):
         assert f"select {column}" not in source
         assert f'"select {column}"' not in source

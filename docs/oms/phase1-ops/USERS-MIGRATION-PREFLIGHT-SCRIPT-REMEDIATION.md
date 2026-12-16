@@ -99,3 +99,59 @@ CI / Owner 应以此退出码为准，而不是解析自然语言输出。
 ## 未修改（按裁定）
 
 `0101_users_table.py`、`.github/workflows/deploy.yml`、`deploy-production.sh` —— 均未改动。
+
+---
+
+## 第二轮：P1 问题修复
+
+ChatGPT 对 `ae2dcbf` 的裁定为 **CONDITIONAL ACCEPTED — 暂不授权执行预检**：
+10 项中 9 项 PASS、1 项 FAIL，另列 3 个 P1 问题。
+
+### P1-1：SQL 未全部限定 schema —— 已修复
+
+`SELECT version_num FROM alembic_version` 与 `SELECT count(*) FROM users`
+都受 `search_path` 影响。若连接环境的 `search_path` 前置了同名表的其他 schema，
+预检会读错 revision 或统计错表。
+
+修复：两处均改为显式 `public.`，并加了静态测试
+`test_no_sql_reads_a_table_without_a_schema` 防止回退。
+
+### P1-2：revision 缺失不能只是 warning —— 已修复
+
+原先没有 `alembic_version` 时只输出 warning，于是「无法证明迁移基线」的库
+也可能得到 `blocked=false`。现在四种情况全部阻断：
+
+| 情况 | 阻断码 |
+|---|---|
+| 无 `alembic_version` 表 | `missing_revision_table` |
+| 表存在但 0 行 | `no_revision` |
+| 多于一行 | `ambiguous_revision` |
+| 单行但不等于 `0100` | `unexpected_revision` |
+
+`EXPECTED_REVISION = "0100"` 是常量：本轮 staging 验证的是 `0100 -> 0101`，
+其他基线不是被验证的库。
+
+### P1-3：文档命令与 JSON 输出不一致 —— 已修复
+
+方案文档的命令补上 `--json`，并增加「用标准 JSON parser 验证文件可解析」
+这一步，同时要求核对退出码与 `blocked` 是否一致。
+
+### 新增测试
+
+| 测试 | 断言 |
+|---|---|
+| `test_revision_must_be_present_and_be_the_expected_baseline` | 四种 revision 情形的阻断码；`0100` 保持 `blocked=false` |
+| `test_search_path_cannot_redirect_the_inspection` | 构造 `shadow` schema（`alembic_version='0099'`、`users` 只有一列），以 `search_path=shadow,public` 连接，仍得到 `S-B` 且无阻断——若未限定 schema 会读到诱饵 |
+| `test_no_sql_reads_a_table_without_a_schema` | 源码中不存在未限定 schema 的表访问 |
+
+### 测试结果
+
+| 环境 | `test_oms_users_migration.py` |
+|---|---|
+| PostgreSQL | **32 passed**，0 skipped |
+| SQLite | 14 passed，18 skipped（18 项 `@pg` 用例） |
+
+### 未修改（按裁定）
+
+`0101_users_table.py`、`deploy.yml`、`deploy-production.sh`。
+未连接 staging / production，未执行 migration，未 merge、未 deploy。
