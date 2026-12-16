@@ -334,6 +334,11 @@ else:
 
 ## 12. 本阶段未做、需后续授权的事项
 
+> **后续状态**：本节列举的四项已由 `NUOTAO-OMS-USERS-MIGRATION-IMPLEMENTATION-R1`
+> 实施（`0101` 迁移、模型索引声明、`0068` docstring 文字修正、PG 测试），
+> 第 5 项（生产/staging 执行）仍未做。实施证据见
+> `docs/oms/phase1-ops/USERS-MIGRATION-IMPLEMENTATION.md`。
+
 1. 新增 `0101_users_table` migration（本阶段只给设计）；
 2. 修改 `User` 模型为 `mfa_enabled` 补 `index=True`（本阶段禁止改 ORM 模型）；
 3. 修正 `0068` 的过时 docstring；

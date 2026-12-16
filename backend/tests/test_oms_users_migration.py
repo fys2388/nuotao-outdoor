@@ -1,0 +1,408 @@
+"""``users`` must exist after ``alembic upgrade head``, with its MFA columns.
+
+Why this module exists
+----------------------
+``User`` is the login model, but no revision created ``users``. ``0068`` only adds
+MFA columns and skips when the table is absent, so a database built from
+migrations alone had no ``users`` at all and ``init_db`` failed with
+``relation "users" does not exist``. ``0101_users_table`` fixes that.
+
+Two layers of evidence:
+
+* static checks that need no database — the revision chain, the column list, the
+  index name, and the fact that ``users`` is no longer excused by the schema
+  parity allow-list. These run everywhere, including the default SQLite CI.
+* PostgreSQL checks that run the real migration chain and inspect the result.
+  They are skipped unless ``TEST_DATABASE_URL`` points at PostgreSQL, matching
+  the convention in ``test_concurrency_approval_postgres.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+BACKEND = Path(__file__).resolve().parents[1]
+VERSIONS = BACKEND / "alembic" / "versions"
+MIGRATION = VERSIONS / "0101_users_table.py"
+MFA_INDEX = "idx_users_mfa_enabled"
+OWNER_MARKER = "nuotao.migration_owner=0101"
+
+EXPECTED_COLUMNS = (
+    "id",
+    "username",
+    "email",
+    "full_name",
+    "hashed_password",
+    "role",
+    "is_active",
+    "last_login_at",
+    "mfa_enabled",
+    "mfa_secret",
+    "mfa_backup_codes",
+    "mfa_enabled_at",
+    "created_at",
+    "updated_at",
+)
+MFA_COLUMNS = ("mfa_enabled", "mfa_secret", "mfa_backup_codes", "mfa_enabled_at")
+
+
+def _load_parity_module():
+    spec = importlib.util.spec_from_file_location(
+        "check_schema_parity_users", BACKEND / "scripts" / "check_schema_parity.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+parity = _load_parity_module()
+
+
+def _postgres_url() -> str | None:
+    url = os.environ.get("TEST_DATABASE_URL", "")
+    if url.startswith(("postgresql+asyncpg://", "postgresql+psycopg://", "postgresql+psycopg2://")):
+        return url
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://") :]
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# static checks                                                               #
+# --------------------------------------------------------------------------- #
+
+
+def test_migration_0101_exists_and_chains_onto_0100():
+    """The new revision must sit directly on top of the current head."""
+    assert MIGRATION.exists(), "migration 0101_users_table.py is missing"
+    source = MIGRATION.read_text(encoding="utf-8")
+    assert re.search(r'^revision\s*=\s*"0101"', source, re.M)
+    assert re.search(r'^down_revision\s*=\s*"0100"', source, re.M)
+
+
+def test_migration_0101_declares_every_model_column():
+    """T3, statically: the create-table branch lists all fourteen columns."""
+    source = MIGRATION.read_text(encoding="utf-8")
+    for column in EXPECTED_COLUMNS:
+        assert f'"{column}"' in source, column
+
+
+def test_model_and_migration_agree_on_the_mfa_index_name():
+    """T13: one index, one name — never ``ix_users_mfa_enabled`` as well."""
+    import app.models  # noqa: F401
+    from app.core.database import Base
+
+    indexes = {i.name for i in Base.metadata.tables["users"].indexes}
+    assert MFA_INDEX in indexes
+    assert "ix_users_mfa_enabled" not in indexes
+    assert MFA_INDEX in MIGRATION.read_text(encoding="utf-8")
+
+
+def test_users_is_not_excused_by_the_parity_allow_list():
+    """T11: the gap is fixed, so it must not appear in either allow-list."""
+    assert "users" not in parity.MODEL_ONLY_ALLOWED
+    assert "users" not in parity.MIGRATION_ONLY_ALLOWED
+
+
+def test_system_settings_is_still_a_registered_known_gap():
+    """Out of scope for this fix, and still reported rather than hidden."""
+    assert "system_settings" in parity.MODEL_ONLY_ALLOWED
+
+
+def test_0068_no_longer_claims_create_all_builds_the_table():
+    """R8: the stale explanation was the reason this gap stayed invisible."""
+    source = (VERSIONS / "0068_add_mfa_columns.py").read_text(encoding="utf-8")
+    assert "create_all" not in source
+    assert "0101" in source
+
+
+def test_0068_execution_logic_and_chain_are_untouched():
+    """Only the docstring may change: the guard and the revision stay as published.
+
+    The assertions are quote-agnostic because ``ruff format`` normalises string
+    quoting; the values are what must not change.
+    """
+    source = (VERSIONS / "0068_add_mfa_columns.py").read_text(encoding="utf-8")
+    quoted = "['\"]"
+    assert re.search(rf"^revision\s*=\s*{quoted}0068{quoted}", source, re.M)
+    assert re.search(rf"^down_revision\s*=\s*{quoted}0067{quoted}", source, re.M)
+    assert "if not _has_users_table():" in source
+    assert re.search(rf"op\.add_column\(\s*{quoted}users{quoted}", source)
+
+
+def test_downgrade_never_infers_ownership_from_the_row_count():
+    """R5: an empty table is not evidence that this revision created it."""
+    source = MIGRATION.read_text(encoding="utf-8")
+    assert OWNER_MARKER in source
+    assert "obj_description" in source
+    # The refusal must come before the drop, and the marker check must exist.
+    drop_at = source.index("op.drop_table(TABLE)")
+    assert source.index("OWNER_MARKER") < drop_at
+    assert source.index("_table_comment(bind)") < drop_at
+
+
+# --------------------------------------------------------------------------- #
+# PostgreSQL checks                                                           #
+# --------------------------------------------------------------------------- #
+
+pg = pytest.mark.skipif(_postgres_url() is None, reason="TEST_DATABASE_URL is not PostgreSQL")
+
+
+def _split_dsn(url: str) -> tuple[str, str]:
+    """Return ``(server_url_without_db, database_name)`` for asyncpg."""
+    dsn = url
+    for prefix in (
+        "postgresql+asyncpg://",
+        "postgresql+psycopg://",
+        "postgresql+psycopg2://",
+    ):
+        if dsn.startswith(prefix):
+            dsn = "postgresql://" + dsn[len(prefix) :]
+            break
+    head, _, tail = dsn.rpartition("/")
+    return head + "/postgres", tail.split("?")[0]
+
+
+async def _recreate_database(name: str) -> str:
+    import asyncpg
+
+    server, _ = _split_dsn(_postgres_url())
+    conn = await asyncpg.connect(server)
+    try:
+        await conn.execute(f'DROP DATABASE IF EXISTS "{name}"')
+        await conn.execute(f'CREATE DATABASE "{name}"')
+    finally:
+        await conn.close()
+    base, _ = _split_dsn(_postgres_url())
+    return base.rsplit("/", 1)[0] + "/" + name
+
+
+def _alembic(db_url: str, *args: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(BACKEND)
+    env["DATABASE_URL"] = "postgresql+asyncpg://" + db_url.split("://", 1)[1]
+    env["JWT_SECRET_KEY"] = "test-secret-key-for-unit-tests-only-0123456789abcdef"
+    env["APP_ENV"] = "test"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.pop("TEST_DATABASE_URL", None)
+    env.pop("ALLOW_SCHEMA_RESET", None)
+    return subprocess.run(
+        [sys.executable, "-m", "alembic", *args],
+        cwd=BACKEND,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+
+
+def _fetch(db_url: str, sql: str):
+    import asyncpg
+
+    async def go():
+        conn = await asyncpg.connect(db_url)
+        try:
+            return await conn.fetch(sql)
+        finally:
+            await conn.close()
+
+    return asyncio.run(go())
+
+
+def _execute(db_url: str, *statements: str) -> None:
+    import asyncpg
+
+    async def go():
+        conn = await asyncpg.connect(db_url)
+        try:
+            for statement in statements:
+                await conn.execute(statement)
+        finally:
+            await conn.close()
+
+    asyncio.run(go())
+
+
+def _scalar(db_url: str, sql: str):
+    rows = _fetch(db_url, sql)
+    return rows[0][0] if rows else None
+
+
+@pg
+def test_fresh_database_gets_users_with_every_column_and_index(tmp_path):
+    """T1/T3/T7: a migration-only database must end up with a usable ``users``."""
+    db_url = asyncio.run(_recreate_database("oms_test_users0101_fresh"))
+    try:
+        first = _alembic(db_url, "upgrade", "head")
+        assert first.returncode == 0, (first.stdout or "") + (first.stderr or "")
+
+        columns = [
+            r["column_name"]
+            for r in _fetch(
+                db_url,
+                "select column_name from information_schema.columns "
+                "where table_schema='public' and table_name='users' "
+                "order by ordinal_position",
+            )
+        ]
+        assert tuple(columns) == EXPECTED_COLUMNS
+
+        indexes = {
+            r["indexname"]
+            for r in _fetch(
+                db_url,
+                "select indexname from pg_indexes where schemaname='public' and tablename='users'",
+            )
+        }
+        assert {MFA_INDEX, "ix_users_email", "ix_users_username", "users_pkey"} <= indexes
+
+        assert _scalar(db_url, "select version_num from alembic_version") == "0101"
+
+        # T7: running it again must be a no-op, not an error.
+        second = _alembic(db_url, "upgrade", "head")
+        assert second.returncode == 0, (second.stdout or "") + (second.stderr or "")
+        assert _scalar(
+            db_url,
+            "select count(*) from information_schema.columns where table_schema='public' and table_name='users'",
+        ) == len(EXPECTED_COLUMNS)
+    finally:
+        asyncio.run(_recreate_database("oms_test_users0101_fresh"))
+
+
+@pg
+def test_partial_mfa_columns_are_completed_without_touching_rows(tmp_path):
+    """T6/T14: a table at 0100 missing some MFA columns is filled in place."""
+    db_url = asyncio.run(_recreate_database("oms_test_users0101_partial"))
+    try:
+        base = _alembic(db_url, "upgrade", "0100")
+        assert base.returncode == 0, (base.stdout or "") + (base.stderr or "")
+        _execute(
+            db_url,
+            "create table users ("
+            " id uuid primary key, username varchar(50) not null, email varchar(255),"
+            " full_name varchar(100), hashed_password varchar(255) not null,"
+            " role varchar(50) not null, is_active boolean not null,"
+            " last_login_at timestamptz, created_at timestamptz not null default now(),"
+            " updated_at timestamptz not null default now(),"
+            " mfa_enabled boolean not null)",
+            "insert into users (id, username, hashed_password, role, is_active, mfa_enabled)"
+            " values (gen_random_uuid(), 'partial', 'hash', 'admin', true, false)",
+        )
+
+        upgraded = _alembic(db_url, "upgrade", "head")
+        assert upgraded.returncode == 0, (upgraded.stdout or "") + (upgraded.stderr or "")
+
+        columns = {
+            r["column_name"]
+            for r in _fetch(
+                db_url,
+                "select column_name from information_schema.columns where table_schema='public' and table_name='users'",
+            )
+        }
+        assert set(MFA_COLUMNS) <= columns
+        assert _scalar(db_url, "select count(*) from users") == 1
+        assert _scalar(db_url, "select username from users") == "partial"
+
+        # T14: pretend the revision never completed and run it again.
+        _execute(db_url, "update alembic_version set version_num = '0100'")
+        rerun = _alembic(db_url, "upgrade", "head")
+        assert rerun.returncode == 0, (rerun.stdout or "") + (rerun.stderr or "")
+        assert _scalar(db_url, "select count(*) from users") == 1
+    finally:
+        asyncio.run(_recreate_database("oms_test_users0101_partial"))
+
+
+@pg
+def test_downgrade_refuses_while_accounts_exist():
+    """T9: credentials are not something a migration deletes."""
+    db_url = asyncio.run(_recreate_database("oms_test_users0101_t9"))
+    try:
+        assert _alembic(db_url, "upgrade", "head").returncode == 0
+        _execute(
+            db_url,
+            "insert into users (id, username, hashed_password, role, is_active, mfa_enabled)"
+            " values (gen_random_uuid(), 'someone', 'hash', 'admin', true, false)",
+        )
+        result = _alembic(db_url, "downgrade", "0100")
+        assert result.returncode != 0
+        assert "refuses to drop" in ((result.stdout or "") + (result.stderr or ""))
+        assert _scalar(db_url, "select to_regclass('public.users')") is not None
+        assert _scalar(db_url, "select count(*) from users") == 1
+    finally:
+        asyncio.run(_recreate_database("oms_test_users0101_t9"))
+
+
+@pg
+def test_downgrade_refuses_an_empty_table_it_did_not_create():
+    """T8: empty is not the same as ours."""
+    db_url = asyncio.run(_recreate_database("oms_test_users0101_t8a"))
+    try:
+        assert _alembic(db_url, "upgrade", "head").returncode == 0
+        _execute(db_url, "comment on table users is null")
+        result = _alembic(db_url, "downgrade", "0100")
+        assert result.returncode != 0
+        assert "refuses to drop" in ((result.stdout or "") + (result.stderr or ""))
+        assert _scalar(db_url, "select to_regclass('public.users')") is not None
+    finally:
+        asyncio.run(_recreate_database("oms_test_users0101_t8a"))
+
+
+@pg
+def test_downgrade_drops_the_empty_table_this_revision_created():
+    """T8: the one case that is provably safe."""
+    db_url = asyncio.run(_recreate_database("oms_test_users0101_t8b"))
+    try:
+        assert _alembic(db_url, "upgrade", "head").returncode == 0
+        assert _scalar(db_url, "select count(*) from users") == 0
+        result = _alembic(db_url, "downgrade", "0100")
+        assert result.returncode == 0, (result.stdout or "") + (result.stderr or "")
+        assert _scalar(db_url, "select to_regclass('public.users')") is None
+        assert _scalar(db_url, "select version_num from alembic_version") == "0100"
+    finally:
+        asyncio.run(_recreate_database("oms_test_users0101_t8b"))
+
+
+def test_offline_sql_contains_the_full_table_and_the_owner_marker():
+    """T10: offline mode cannot inspect, so it emits the create-table DDL."""
+    result = _alembic("postgresql://postgres@127.0.0.1/nonexistent", "upgrade", "0100:0101", "--sql")
+    assert result.returncode == 0, (result.stdout or "") + (result.stderr or "")
+    sql = result.stdout
+    assert "CREATE TABLE users" in sql
+    for column in EXPECTED_COLUMNS:
+        assert column in sql, column
+    assert MFA_INDEX in sql
+    assert OWNER_MARKER in sql
+
+
+@pg
+def test_mfa_index_definition_matches_the_model():
+    """T13: same name, same column, not unique — on both sides."""
+    import app.models  # noqa: F401
+    from app.core.database import Base
+
+    model_index = next(i for i in Base.metadata.tables["users"].indexes if i.name == MFA_INDEX)
+    assert [c.name for c in model_index.columns] == ["mfa_enabled"]
+    assert not model_index.unique
+
+    db_url = asyncio.run(_recreate_database("oms_test_users0101_t13"))
+    try:
+        assert _alembic(db_url, "upgrade", "head").returncode == 0
+        definition = _scalar(
+            db_url,
+            "select indexdef from pg_indexes where schemaname='public' and indexname='idx_users_mfa_enabled'",
+        )
+        assert definition is not None
+        assert "(mfa_enabled)" in definition
+        assert "UNIQUE" not in definition.upper()
+    finally:
+        asyncio.run(_recreate_database("oms_test_users0101_t13"))

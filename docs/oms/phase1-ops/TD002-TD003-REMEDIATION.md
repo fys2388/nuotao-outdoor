@@ -71,6 +71,12 @@
 
 ### B3：双向差异清单与逐表分类
 
+> **后续更新（`0101_users_table`）**：`users` 已修复。本节的 D_model=2 是
+> `c23ec9b` 时点的快照；`NUOTAO-OMS-USERS-MIGRATION-IMPLEMENTATION-R1` 新增的
+> `0101` 建出了该表，当前检查结果为 `D_model=1`（只剩 `system_settings`），
+> `users` 已从 allow-list 移除。详见
+> `docs/oms/phase1-ops/USERS-MIGRATION-IMPLEMENTATION.md`。
+
 **D_model（模型有、migration 无）= 2**
 
 | 表 | 分类 | 证据 |

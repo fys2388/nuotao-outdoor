@@ -49,9 +49,10 @@ MIGRATION_ONLY_ALLOWED: dict[str, str] = {
 #: the check reports them once, clearly, instead of failing on a condition that
 #: is already documented. Removing an entry is how a fix gets verified.
 MODEL_ONLY_ALLOWED: dict[str, str] = {
-    # 0068 documents that the table may not exist, and a fresh migration-only
-    # database does not have it. Login depends on this table.
-    "users": "KNOWN GAP: no migration creates users (0068 skips when absent)",
+    # ``users`` was removed from this list by 0101_users_table, which creates the
+    # table (MFA columns included). Its absence from the list is what proves the
+    # fix; tests/test_oms_migration_parity.py asserts that.
+    #
     # No revision mentions this table at all.
     "system_settings": "KNOWN GAP: no migration creates system_settings",
 }
@@ -69,10 +70,9 @@ def model_tables() -> set[str]:
     for schema purposes.
     """
     try:
-        import app.main  # noqa: F401
+        import app.main
     except Exception as exc:  # pragma: no cover - depends on the environment
-        print(f"note: app.main could not be imported ({type(exc).__name__}); "
-              "using app.models instead", file=sys.stderr)
+        print(f"note: app.main could not be imported ({type(exc).__name__}); using app.models instead", file=sys.stderr)
         import app.models  # noqa: F401
 
     from app.core.database import Base
@@ -88,15 +88,13 @@ def migration_tables(database_url: str) -> set[str]:
     dsn = database_url
     for prefix in ("postgresql+asyncpg://", "postgresql+psycopg://", "postgresql+psycopg2://"):
         if dsn.startswith(prefix):
-            dsn = "postgresql://" + dsn[len(prefix):]
+            dsn = "postgresql://" + dsn[len(prefix) :]
             break
 
     async def fetch() -> set[str]:
         conn = await asyncpg.connect(dsn)
         try:
-            rows = await conn.fetch(
-                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
-            )
+            rows = await conn.fetch("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
             return {row["tablename"] for row in rows}
         finally:
             await conn.close()
@@ -104,9 +102,7 @@ def migration_tables(database_url: str) -> set[str]:
     return asyncio.run(fetch())
 
 
-def compute_drift(
-    models: set[str], actual: set[str]
-) -> tuple[list[str], list[str], list[str], list[str]]:
+def compute_drift(models: set[str], actual: set[str]) -> tuple[list[str], list[str], list[str], list[str]]:
     """Split the two differences into known and unexplained.
 
     Returns ``(known_model_only, unexplained_model_only, known_migration_only,
@@ -166,8 +162,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if unexplained_model or unexplained_migration:
         print(
-            "FAIL: unexplained schema drift: "
-            f"{unexplained_model + unexplained_migration}",
+            f"FAIL: unexplained schema drift: {unexplained_model + unexplained_migration}",
             file=sys.stderr,
         )
         return 1
