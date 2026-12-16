@@ -171,11 +171,30 @@ WindowsApps 的 3.12.10，可正常执行。
 改动的 5 个文件做了完整扫描，结果为空。钩子自动生成的 `.secrets.baseline`（内容
 `{}`）已删除——是否把 baseline 纳入仓库属独立的策略决定，不在本阶段授权内。
 
-### 5.3 本次提交方式
+### 5.3 本次提交方式：没有使用 `--no-verify`
 
-本次**没有**使用 `--no-verify`：先让 pre-commit 跑到失败、取得环境失败的原始
-证据，再单独执行三个钩子取得通过证据。若 pre-commit 仍因环境问题无法整体通过，
-提交时会记录该情况并附上上面的独立证据。
+环境问题的解决办法很简单：把可用的解释器目录加进 PATH 再提交。
+
+```powershell
+$env:PATH = 'C:\temp\dsh\r2a-venv\Scripts;' + $env:PATH
+git commit -F <message-file>
+```
+
+结果 **五个钩子全部 Passed**：
+
+```
+gitleaks (staged diff secret scanning)...................................Passed
+detect-secrets (baseline scan)...........................................Passed
+refuse .env files in commits.............................................Passed
+ruff.....................................................................Passed
+ruff-format..............................................................Passed
+```
+
+所以本次提交走的是正常钩子路径，安全扫描是自动执行的，不是人工判断。
+
+`detect-secrets` 钩子在仓库没有 `.secrets.baseline` 时会自动创建一个内容为 `{}`
+的 baseline。该文件**未纳入本次提交**——是否把 baseline 纳入仓库属独立的策略
+决定，不在本阶段授权内。副作用是每次提交后工作区会多出这个未跟踪文件。
 
 ---
 
