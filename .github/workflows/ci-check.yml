@@ -45,6 +45,52 @@ jobs:
           pip install pip-audit -q
           pip-audit --desc on || true
 
+  schema-parity:
+    name: Backend · schema parity (models vs migrations)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    # The two schema descriptions in this repo — Base.metadata and
+    # alembic/versions — must not drift. They did: operation_logs was registered
+    # on the metadata but no migration created it, so a database built from
+    # migrations alone lacked a table the order status path writes to, while the
+    # SQLite job (which builds from models) stayed green.
+    #
+    # This job provisions an empty PostgreSQL database, applies every revision,
+    # then compares the result against the model tables. A difference that is not
+    # on the investigated allow-list fails the build.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nuotao
+          POSTGRES_PASSWORD: nuotao
+          POSTGRES_DB: nuotao_parity
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nuotao"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      JWT_SECRET_KEY: ${{ secrets.CI_TEST_JWT_KEY }}
+      DATABASE_URL: postgresql+asyncpg://nuotao:nuotao@localhost:5432/nuotao_parity
+      SCHEMA_PARITY_DATABASE_URL: postgresql+asyncpg://nuotao:nuotao@localhost:5432/nuotao_parity
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Apply every migration to an empty database
+        run: alembic upgrade head
+      - name: Compare model tables with the migrated schema
+        run: python scripts/check_schema_parity.py
+
   postgres-concurrency:
     name: Backend · PostgreSQL dual-connection concurrency
     runs-on: ubuntu-latest
