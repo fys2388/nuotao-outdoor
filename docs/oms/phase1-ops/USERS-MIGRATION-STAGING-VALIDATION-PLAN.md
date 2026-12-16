@@ -49,7 +49,7 @@ ChatGPT 要求「只读确认 staging 当前 Alembic revision、PostgreSQL 版�
 | 主键 | `pg_constraint where contype='p'` |
 | 索引定义 | `pg_indexes.indexdef` |
 | 表注释（归属标记） | `select obj_description('public.users'::regclass, 'pg_class')` |
-| 行数 | `select count(*) from users`（**仅计数，不取任何字段**） |
+| 行数 | `select count(*) from users`（**不读取也不输出任何账号字段**；这是对业务表的一次读取，不是「完全不接触业务数据」） |
 
 脚本对缺失的 `users` 表、缺失的 `alembic_version` 均正常返回，不抛错。
 
@@ -59,7 +59,7 @@ ChatGPT 要求「只读确认 staging 当前 Alembic revision、PostgreSQL 版�
 
 | 测试 | 断言 |
 |---|---|
-| `test_inspection_script_classifies_every_situation` | 在独立 PostgreSQL 数据库上构造 S-A / S-C / S-D / S-E / S-B 五种状态，逐一断言脚本给出的判定，并断言 S-D 报出列差异、S-E 报出索引差异 |
+| `test_inspection_script_classifies_every_situation` | 在独立 PostgreSQL 数据库上构造 S-A / S-C / S-D / S-E / S-B 五种状态，逐一断言脚本给出的判定，并断言 S-D 报出 **MFA 列**差异、S-E 报出索引差异，以及「非 MFA 列不符仍是 S-B 但带 `other_column_problems`」 |
 | `test_inspection_script_reads_no_account_fields` | 源码层面断言脚本只读 `count(*)`，不 select `username` / `email` / `hashed_password`，且不含任何 `insert` / `update` / `delete` / `drop` / `alter` |
 
 运行结果：
@@ -76,10 +76,28 @@ ChatGPT 要求「只读确认 staging 当前 Alembic revision、PostgreSQL 版�
 | **S-A** 无 `users` | `NULL` | 建 14 列 + 3 索引 + 归属标记 | 低（等同全新库） |
 | **S-B** 有 `users`、MFA 列完整 | 非空 | 只补 `idx_users_mfa_enabled`，并写**无**归属标记 | 低 |
 | **S-C** 有 `users`、缺部分 MFA 列 | 非空 | 逐列补缺 | 中（需确认补列不违反业务） |
-| **S-D** 有 `users`、某列类型/可空性不符 | 非空 | **报错停止** | 高（需人工决定） |
+| **S-D** 有 `users`、**MFA 列**类型/可空性不符 | 非空 | **报错停止** | 高（需人工决定） |
 | **S-E** 有 `users`、`idx_users_mfa_enabled` 存在但定义不符 | 非空 | **报错停止** | 高（需人工决定） |
 
 **预检结论必须落到上表某一格**，否则不进入执行阶段。
+
+---
+
+### 1.3 S-D 的判定范围与 0101 的管理范围必须一致
+
+`0101` 在**已有表**上只协调 4 个 MFA 列和 MFA 索引，**不校验其余 10 列**。
+因此预检脚本把列差异分成两组，避免让报告暗示 0101 会验证所有历史列：
+
+| 组 | 内容 | 对判定的影响 |
+|---|---|---|
+| `column_problems` | 4 个 MFA 列的类型 / 可空性不符 | **决定 S-D**（0101 会因此拒绝） |
+| `other_column_problems` | 其余 10 列的类型 / 可空性不符 | **不影响判定**，只作为 `WARNING` 输出 |
+
+也就是说：`role` 是 `integer` 时，0101 照常执行，预检给出 S-B/S-C 加一条警告；
+`mfa_secret` 是 `integer` 时，0101 会拒绝，预检给出 S-D。
+
+这一边界由测试 `test_inspection_script_classifies_every_situation` 固化
+（其中包含一个「非 MFA 列不符 → 仍是 S-B，但有 `other_column_problems`」的断言）。
 
 ---
 

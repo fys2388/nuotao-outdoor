@@ -94,6 +94,7 @@ async def inspect(dsn: str) -> dict:
             report["owner_marker"] = None
             report["row_count"] = None
             report["column_problems"] = []
+            report["other_column_problems"] = []
             report["mfa_columns_missing"] = list(MFA_COLUMNS)
             report["mfa_index"] = None
             return report
@@ -117,16 +118,22 @@ async def inspect(dsn: str) -> dict:
         ]
         actual = {c["name"]: c for c in report["columns"]}
 
-        problems = []
+        # 0101 only reconciles the four MFA columns on a pre-existing table. It
+        # never looks at the other ten, so a mismatch there is information, not a
+        # reason for the migration to refuse.
+        mfa_problems: list[str] = []
+        other_problems: list[str] = []
         for name, expected_type, expected_nullable in EXPECTED_COLUMNS:
             found = actual.get(name)
             if found is None:
                 continue  # reported separately as a missing MFA column
+            bucket = mfa_problems if name in MFA_COLUMNS else other_problems
             if found["type"] != expected_type:
-                problems.append(f"{name}: type is {found['type']}, expected {expected_type}")
+                bucket.append(f"{name}: type is {found['type']}, expected {expected_type}")
             if found["nullable"] != expected_nullable:
-                problems.append(f"{name}: nullable is {found['nullable']}, expected {expected_nullable}")
-        report["column_problems"] = problems
+                bucket.append(f"{name}: nullable is {found['nullable']}, expected {expected_nullable}")
+        report["column_problems"] = mfa_problems
+        report["other_column_problems"] = other_problems
         report["mfa_columns_missing"] = [c for c in MFA_COLUMNS if c not in actual]
         report["extra_columns"] = [
             c["name"] for c in report["columns"] if c["name"] not in {n for n, _, _ in EXPECTED_COLUMNS}
@@ -168,8 +175,8 @@ async def inspect(dsn: str) -> dict:
         report["row_count"] = await conn.fetchval("select count(*) from users")
 
         # Which of the five situations the database is in.
-        if problems or report["mfa_index_problems"]:
-            report["situation"] = "S-D" if problems else "S-E"
+        if mfa_problems or report["mfa_index_problems"]:
+            report["situation"] = "S-D" if mfa_problems else "S-E"
         elif report["mfa_columns_missing"]:
             report["situation"] = "S-C"
         else:
@@ -237,7 +244,9 @@ def main(argv: list[str] | None = None) -> int:
     if report.get("extra_columns"):
         print(f"extra columns : {report['extra_columns']}")
     for problem in report["column_problems"]:
-        print(f"COLUMN PROBLEM: {problem}")
+        print(f"MFA COLUMN PROBLEM: {problem}")
+    for problem in report.get("other_column_problems", []):
+        print(f"WARNING (0101 does not check this column): {problem}")
     for problem in report.get("mfa_index_problems", []):
         print(f"INDEX PROBLEM : {problem}")
     if report["indexes"]:

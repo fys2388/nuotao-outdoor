@@ -635,7 +635,7 @@ def test_inspection_script_classifies_every_situation():
         "S-C": [f"create table users ({_BASE_COLUMNS}, mfa_enabled boolean not null)"],
         "S-D": [
             f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
-            "alter table users alter column role type integer using 1",
+            "alter table users alter column mfa_secret type integer using 1",
         ],
         "S-E": [
             f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
@@ -658,6 +658,23 @@ def test_inspection_script_classifies_every_situation():
                 assert report["mfa_index_problems"]
         finally:
             asyncio.run(_recreate_database(name))
+
+    # A wrong column that 0101 does not manage must not be reported as a refusal.
+    name = "oms_test_users0101_foreign"
+    db_url = asyncio.run(_recreate_database(name))
+    try:
+        assert _alembic(db_url, "upgrade", "0100").returncode == 0
+        _execute(
+            db_url,
+            f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
+            "alter table users alter column role type integer using 1",
+        )
+        report = _inspect(db_url)
+        assert report["situation"] == "S-B", report["situation"]
+        assert report["column_problems"] == []
+        assert any("role" in problem for problem in report["other_column_problems"])
+    finally:
+        asyncio.run(_recreate_database(name))
 
     # S-B is what a healthy 0101 database looks like.
     name = "oms_test_users0101_sb"
