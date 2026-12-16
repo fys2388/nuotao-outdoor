@@ -595,6 +595,94 @@ def test_a_partial_mfa_index_is_rejected():
         asyncio.run(_recreate_database(name))
 
 
+def _load_inspector():
+    spec = importlib.util.spec_from_file_location(
+        "inspect_staging_users", BACKEND / "scripts" / "inspect_staging_users.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _inspect(db_url: str) -> dict:
+    inspector = _load_inspector()
+    dsn = "postgresql://" + db_url.split("://", 1)[1]
+    return asyncio.run(inspector.inspect(dsn))
+
+
+_BASE_COLUMNS = (
+    " id uuid primary key, username varchar(50) not null, email varchar(255),"
+    " full_name varchar(100), hashed_password varchar(255) not null,"
+    " role varchar(50) not null, is_active boolean not null, last_login_at timestamptz,"
+    " created_at timestamptz not null default now(),"
+    " updated_at timestamptz not null default now()"
+)
+_MFA_COLUMNS_SQL = (
+    " mfa_enabled boolean not null, mfa_secret varchar(64), mfa_backup_codes jsonb, mfa_enabled_at timestamptz"
+)
+
+
+@pg
+def test_inspection_script_classifies_every_situation():
+    """The pre-flight script must name the state before anyone migrates staging.
+
+    0101 creates, completes or refuses depending on what it finds, so the
+    inspection script is what decides whether a migration window is safe.
+    """
+    cases = {
+        "S-A": [],  # no users table at all
+        "S-C": [f"create table users ({_BASE_COLUMNS}, mfa_enabled boolean not null)"],
+        "S-D": [
+            f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
+            "alter table users alter column role type integer using 1",
+        ],
+        "S-E": [
+            f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
+            "create index idx_users_mfa_enabled on users (mfa_enabled) where mfa_enabled = true",
+        ],
+    }
+
+    for expected, statements in cases.items():
+        name = f"oms_test_users0101_{expected.lower().replace('-', '')}"
+        db_url = asyncio.run(_recreate_database(name))
+        try:
+            assert _alembic(db_url, "upgrade", "0100").returncode == 0
+            if statements:
+                _execute(db_url, *statements)
+            report = _inspect(db_url)
+            assert report["situation"] == expected, (expected, report)
+            if expected == "S-D":
+                assert report["column_problems"]
+            if expected == "S-E":
+                assert report["mfa_index_problems"]
+        finally:
+            asyncio.run(_recreate_database(name))
+
+    # S-B is what a healthy 0101 database looks like.
+    name = "oms_test_users0101_sb"
+    db_url = asyncio.run(_recreate_database(name))
+    try:
+        assert _alembic(db_url, "upgrade", "head").returncode == 0
+        report = _inspect(db_url)
+        assert report["situation"] == "S-B"
+        assert report["owner_marker"] == OWNER_MARKER
+        assert report["row_count"] == 0
+    finally:
+        asyncio.run(_recreate_database(name))
+
+
+def test_inspection_script_reads_no_account_fields():
+    """The pre-flight runs against staging, so it must not read account data."""
+    source = (BACKEND / "scripts" / "inspect_staging_users.py").read_text(encoding="utf-8")
+    assert "count(*) from users" in source
+    for column in ("username", "email", "hashed_password"):
+        assert f"select {column}" not in source
+    # No DDL or DML of any kind.
+    for keyword in ("insert into", "update ", "delete from", "drop ", "alter "):
+        assert keyword not in source.lower(), keyword
+
+
 @pg
 def test_mfa_index_definition_matches_the_model():
     """T13: same name, same column, not unique — on both sides."""
