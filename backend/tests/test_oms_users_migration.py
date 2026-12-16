@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -886,6 +887,64 @@ def test_no_sql_reads_a_table_without_a_schema():
         assert unqualified not in lowered, unqualified
     assert f"from {{schema}}.alembic_version" in lowered
     assert f"from {{schema}}.{{table}}" in lowered
+
+
+@pg
+def test_json_output_parses_and_agrees_with_the_exit_code(tmp_path):
+    """The documented command must produce a file a JSON parser accepts.
+
+    The plan tells the operator to redirect `--json` output and validate it, so
+    this runs the script the same way and checks the two signals agree. A
+    mismatch between the exit code and `blocked` is treated as a failed
+    pre-flight, never as success.
+    """
+    script = BACKEND / "scripts" / "inspect_staging_users.py"
+    table = f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})"
+
+    scenarios = {
+        "clean": ([table], 0, False),
+        "blocked": (
+            [table, "alter table users alter column mfa_secret type integer using 1"],
+            3,
+            True,
+        ),
+    }
+
+    for name, (statements, expected_rc, expected_blocked) in scenarios.items():
+        db = f"oms_test_users0101_json_{name}"
+        db_url = _scratch(db)
+        try:
+            _execute(db_url, *statements)
+            out_path = tmp_path / f"pre_{name}.json"
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(BACKEND)
+            env["PYTHONIOENCODING"] = "utf-8"
+            env.pop("STAGING_DATABASE_URL", None)
+            env.pop("DATABASE_URL", None)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--database-url",
+                    db_url,
+                    "--json",
+                ],
+                cwd=BACKEND,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+            out_path.write_text(result.stdout, encoding="utf-8")
+
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+            assert result.returncode == expected_rc, (name, result.returncode)
+            assert report["blocked"] is expected_blocked, name
+            # The two signals must never disagree.
+            assert (result.returncode == 3) == report["blocked"], name
+        finally:
+            asyncio.run(_recreate_database(db))
 
 
 def test_exit_codes_are_machine_readable():
