@@ -66,20 +66,52 @@ ChatGPT 要求「只读确认 staging 当前 Alembic revision、PostgreSQL 版�
 
 | 环境 | `test_oms_users_migration.py` |
 |---|---|
-| PostgreSQL | 23 passed，0 skipped |
-| SQLite | 12 passed，11 skipped（11 项 `@pg` 用例） |
+| PostgreSQL | 29 passed，0 skipped |
+| SQLite | 13 passed，16 skipped（16 项 `@pg` 用例） |
 
 ### 1.2 判定：staging 属于哪种情况
 
-| 情况 | `to_regclass('users')` | 0101 的行为 | 风险 |
+| 情况 | 触发条件 | 0101 的行为 | 阻断 |
 |---|---|---|---|
-| **S-A** 无 `users` | `NULL` | 建 14 列 + 3 索引 + 归属标记 | 低（等同全新库） |
-| **S-B** 有 `users`、MFA 列完整 | 非空 | 只补 `idx_users_mfa_enabled`，并写**无**归属标记 | 低 |
-| **S-C** 有 `users`、缺部分 MFA 列 | 非空 | 逐列补缺 | 中（需确认补列不违反业务） |
-| **S-D** 有 `users`、**MFA 列**类型/可空性不符 | 非空 | **报错停止** | 高（需人工决定） |
-| **S-E** 有 `users`、`idx_users_mfa_enabled` 存在但定义不符 | 非空 | **报错停止** | 高（需人工决定） |
+| **S-A** | 无 `users` 表 | 建 14 列 + 3 索引 + 归属标记 | 否 |
+| **S-B** | `users` 完整 | 只补 `idx_users_mfa_enabled`，**不写**归属标记 | 否 |
+| **S-C** | 缺 MFA 列，但 `mfa_enabled` 在（或表为空） | 逐列补缺 | 否 |
+| **S-D** | **MFA 列**类型 / 长度 / 可空性不符 | **报错停止** | **是** |
+| **S-E** | `idx_users_mfa_enabled` 定义不符（含部分索引、UNIQUE） | **报错停止** | **是** |
+| **S-F** | 表**已有数据**且缺 `mfa_enabled` | `ADD COLUMN ... NOT NULL` 无默认值，PostgreSQL 在有数据的表上**直接失败** | **是** |
+| **S-X** | 名为 `users` 的对象不是普通表（视图 / 外部表 / 分区表） | 0101 无法管理 | **是** |
 
-**预检结论必须落到上表某一格**，否则不进入执行阶段。
+除情形之外，以下情况也会**独立阻断**，且与情形并列报告：
+
+| 阻断码 | 含义 |
+|---|---|
+| `ambiguous_revision` | `alembic_version` 多于一行（不再用 `LIMIT 1` 掩盖） |
+| `not_a_table` | `users` 的 `relkind` 不是 `r` |
+| `missing_core_column` | 缺 10 个非 MFA 核心列之一（0101 不创建，但应用需要） |
+| `mfa_column_mismatch` | 4 个 MFA 列之一与模型不符 |
+| `mfa_index_mismatch` | MFA 索引定义不符 |
+| `mfa_enabled_not_nullable_on_populated_table` | 情形 S-F |
+| `invalid_index` | 任一索引 `indisvalid` / `indisready` 为假 |
+| `unexpected_owner_marker` | 表注释存在但不等于 `nuotao.migration_owner=0101` |
+| `owner_marker_without_revision` | 注释是归属标记，但 Alembic 尚未到 `0101`，说明标记不是本迁移写的 |
+
+**预检结论必须落到上表某一格且 `blocked=false`**，否则不进入执行阶段。
+
+### 1.2.1 退出码（机器可识别）
+
+| 码 | 含义 |
+|---|---|
+| `0` | 检查完成，无阻断 |
+| `2` | 无法运行（无 URL、连接失败） |
+| `3` | 检查完成，**存在阻断** |
+
+调用方必须依据退出码或 JSON 的 `blocked` 字段分支，**不得解析自然语言输出**。
+
+### 1.2.2 不会误连其他环境
+
+`--database-url` 缺省时**只**读取 `STAGING_DATABASE_URL`。
+**不使用 `DATABASE_URL` 作为 fallback**——否则一次疏忽就会把开发库或生产库当成
+staging 来检查。两者都没有时直接返回退出码 2。
 
 ---
 

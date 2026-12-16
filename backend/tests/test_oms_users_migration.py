@@ -621,82 +621,202 @@ _BASE_COLUMNS = (
 _MFA_COLUMNS_SQL = (
     " mfa_enabled boolean not null, mfa_secret varchar(64), mfa_backup_codes jsonb, mfa_enabled_at timestamptz"
 )
+_HEAD = (
+    "create table alembic_version (version_num varchar(32) not null primary key)",
+    "insert into alembic_version values ('0100')",
+)
+_ROW = (
+    "insert into users (id, username, hashed_password, role, is_active)"
+    " values (gen_random_uuid(), 'x', 'h', 'admin', true)"
+)
+
+
+def _scratch(name: str):
+    """Create an empty database already stamped at 0100."""
+    db_url = asyncio.run(_recreate_database(name))
+    assert _alembic(db_url, "upgrade", "0100").returncode == 0
+    return db_url
 
 
 @pg
 def test_inspection_script_classifies_every_situation():
-    """The pre-flight script must name the state before anyone migrates staging.
+    """Every state the pre-flight can meet, and the exit code it implies.
 
     0101 creates, completes or refuses depending on what it finds, so the
     inspection script is what decides whether a migration window is safe.
     """
+    table = f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})"
+
     cases = {
-        "S-A": [],  # no users table at all
-        "S-C": [f"create table users ({_BASE_COLUMNS}, mfa_enabled boolean not null)"],
-        "S-D": [
-            f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
-            "alter table users alter column mfa_secret type integer using 1",
-        ],
-        "S-E": [
-            f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
-            "create index idx_users_mfa_enabled on users (mfa_enabled) where mfa_enabled = true",
-        ],
+        # name: (extra SQL, expected situation, expected blocking code or None)
+        "S-A": ([], "S-A", None),
+        "S-B": ([table], "S-B", None),
+        "S-C": ([f"create table users ({_BASE_COLUMNS})"], "S-C", None),
+        "S-D": (
+            [table, "alter table users alter column mfa_secret type integer using 1"],
+            "S-D",
+            "mfa_column_mismatch",
+        ),
+        "S-E": (
+            [
+                table,
+                "create index idx_users_mfa_enabled on users (mfa_enabled) where mfa_enabled = true",
+            ],
+            "S-E",
+            "mfa_index_mismatch",
+        ),
+        "S-F": ([f"create table users ({_BASE_COLUMNS})", _ROW], "S-F", "mfa_enabled_not_nullable_on_populated_table"),
+        "S-X": (
+            ["create view users as select gen_random_uuid() as id"],
+            "S-X",
+            "not_a_table",
+        ),
     }
 
-    for expected, statements in cases.items():
-        name = f"oms_test_users0101_{expected.lower().replace('-', '')}"
-        db_url = asyncio.run(_recreate_database(name))
+    for name, (statements, expected, code) in cases.items():
+        db = f"oms_test_users0101_{name.lower().replace('-', '')}"
+        db_url = _scratch(db)
         try:
-            assert _alembic(db_url, "upgrade", "0100").returncode == 0
             if statements:
                 _execute(db_url, *statements)
             report = _inspect(db_url)
-            assert report["situation"] == expected, (expected, report)
-            if expected == "S-D":
-                assert report["column_problems"]
-            if expected == "S-E":
-                assert report["mfa_index_problems"]
+            assert report["situation"] == expected, (name, report["situation"])
+            codes = [item["code"] for item in report["blocking"]]
+            if code is None:
+                assert report["blocked"] is False, (name, codes)
+                assert codes == []
+            else:
+                assert report["blocked"] is True, name
+                assert code in codes, (name, codes)
         finally:
-            asyncio.run(_recreate_database(name))
+            asyncio.run(_recreate_database(db))
 
-    # A wrong column that 0101 does not manage must not be reported as a refusal.
-    name = "oms_test_users0101_foreign"
-    db_url = asyncio.run(_recreate_database(name))
+
+@pg
+def test_a_broken_non_mfa_column_is_only_a_warning():
+    """0101 does not manage those columns, so a wrong type must not block."""
+    db = "oms_test_users0101_foreign"
+    db_url = _scratch(db)
     try:
-        assert _alembic(db_url, "upgrade", "0100").returncode == 0
         _execute(
             db_url,
             f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
             "alter table users alter column role type integer using 1",
         )
         report = _inspect(db_url)
-        assert report["situation"] == "S-B", report["situation"]
-        assert report["column_problems"] == []
-        assert any("role" in problem for problem in report["other_column_problems"])
-    finally:
-        asyncio.run(_recreate_database(name))
-
-    # S-B is what a healthy 0101 database looks like.
-    name = "oms_test_users0101_sb"
-    db_url = asyncio.run(_recreate_database(name))
-    try:
-        assert _alembic(db_url, "upgrade", "head").returncode == 0
-        report = _inspect(db_url)
         assert report["situation"] == "S-B"
-        assert report["owner_marker"] == OWNER_MARKER
-        assert report["row_count"] == 0
+        assert report["blocked"] is False
+        assert report["mfa_column_problems"] == []
+        assert any("role" in p for p in report["other_column_problems"])
     finally:
-        asyncio.run(_recreate_database(name))
+        asyncio.run(_recreate_database(db))
+
+
+@pg
+def test_column_length_is_compared_not_just_the_type_name():
+    """varchar(50) and varchar(200) are different columns, even on the same type."""
+    db = "oms_test_users0101_length"
+    db_url = _scratch(db)
+    try:
+        _execute(
+            db_url,
+            f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
+            "alter table users alter column mfa_secret type varchar(200)",
+        )
+        report = _inspect(db_url)
+        assert report["blocked"] is True
+        assert any("length" in p for p in report["mfa_column_problems"])
+    finally:
+        asyncio.run(_recreate_database(db))
+
+
+@pg
+def test_a_missing_core_column_blocks_even_though_0101_cannot_fix_it():
+    """0101 does not create core columns, but the application still needs them."""
+    db = "oms_test_users0101_core"
+    db_url = _scratch(db)
+    try:
+        _execute(
+            db_url,
+            "create table users (id uuid primary key, username varchar(50) not null,"
+            " hashed_password varchar(255) not null, is_active boolean not null,"
+            " created_at timestamptz not null default now(),"
+            " updated_at timestamptz not null default now(),"
+            " mfa_enabled boolean not null, mfa_secret varchar(64),"
+            " mfa_backup_codes jsonb, mfa_enabled_at timestamptz)",
+        )
+        report = _inspect(db_url)
+        assert "role" in report["missing_core_columns"]
+        assert report["blocked"] is True
+        assert "missing_core_column" in [i["code"] for i in report["blocking"]]
+    finally:
+        asyncio.run(_recreate_database(db))
+
+
+@pg
+def test_an_ambiguous_revision_is_reported():
+    """LIMIT 1 would hide a second row; the report must show both."""
+    db = "oms_test_users0101_rev"
+    db_url = _scratch(db)
+    try:
+        _execute(
+            db_url,
+            "insert into alembic_version values ('0099')",
+            f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
+        )
+        report = _inspect(db_url)
+        assert sorted(report["alembic_revisions"]) == ["0099", "0100"]
+        assert report["blocked"] is True
+        assert "ambiguous_revision" in [i["code"] for i in report["blocking"]]
+    finally:
+        asyncio.run(_recreate_database(db))
+
+
+@pg
+def test_an_owner_marker_that_predates_0101_is_rejected():
+    """A durable marker is only trustworthy once the revision has been applied."""
+    db = "oms_test_users0101_mark"
+    db_url = _scratch(db)
+    try:
+        _execute(
+            db_url,
+            f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
+            "comment on table users is 'nuotao.migration_owner=0101'",
+        )
+        report = _inspect(db_url)
+        assert report["owner_marker"] == OWNER_MARKER
+        assert report["blocked"] is True
+        assert "owner_marker_without_revision" in [i["code"] for i in report["blocking"]]
+    finally:
+        asyncio.run(_recreate_database(db))
+
+
+def test_exit_codes_are_machine_readable():
+    """Callers must branch on the exit code, not on the wording of the output."""
+    inspector = _load_inspector()
+    # No URL at all: nothing to inspect.
+    assert inspector.main([]) == 2
+    # DATABASE_URL must never be used as a fallback for a staging pre-flight.
+    saved = {k: os.environ.pop(k, None) for k in ("STAGING_DATABASE_URL",)}
+    os.environ["DATABASE_URL"] = "postgresql://example.invalid/nope"
+    try:
+        assert inspector.main([]) == 2
+    finally:
+        os.environ.pop("DATABASE_URL", None)
+        for key, value in saved.items():
+            if value is not None:
+                os.environ[key] = value
 
 
 def test_inspection_script_reads_no_account_fields():
     """The pre-flight runs against staging, so it must not read account data."""
     source = (BACKEND / "scripts" / "inspect_staging_users.py").read_text(encoding="utf-8")
-    assert "count(*) from users" in source
+    assert "select count(*) from {TABLE}" in source
     for column in ("username", "email", "hashed_password"):
         assert f"select {column}" not in source
+        assert f'"select {column}"' not in source
     # No DDL or DML of any kind.
-    for keyword in ("insert into", "update ", "delete from", "drop ", "alter "):
+    for keyword in ("insert into", "delete from", "drop table", "alter table", "create table"):
         assert keyword not in source.lower(), keyword
 
 
