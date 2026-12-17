@@ -121,15 +121,24 @@ jobs:
             fi
 
             echo "=== [staging] backend syntax check ==="
+            # Reuse the running backend's virtualenv instead of building one.
+            # The host has no python3-venv package, so `python3 -m venv` aborts
+            # with "ensurepip is not available" and blocked every deploy. A
+            # syntax pass and the offline migration dry-run only need the
+            # dependencies to be importable, which this venv already provides;
+            # it is read-only use, nothing in it is modified.
+            VENV=/opt/nuotao-ai-os/backend/.venv
+            if [ ! -x "$VENV/bin/python" ]; then
+              echo "ERROR: expected an existing virtualenv at $VENV"
+              exit 1
+            fi
+            echo "[staging] using $VENV ($("$VENV/bin/python" -V 2>&1))"
             cd "$STAGE/backend"
-            python3 -m venv .venv
-            . "$STAGE/backend/.venv/bin/activate"
-            pip install -e . --quiet 2>/dev/null || pip install -r requirements.txt --quiet
-            python -m compileall -q app
+            "$VENV/bin/python" -m compileall -q app
             echo "[staging] syntax OK"
 
             echo "=== [staging] migration dry-run (SQL only, not applied) ==="
-            if alembic upgrade head --sql > /tmp/nuotao_migration_dryrun.sql 2>/tmp/nuotao_migration_err.txt; then
+            if "$VENV/bin/python" -m alembic upgrade head --sql > /tmp/nuotao_migration_dryrun.sql 2>/tmp/nuotao_migration_err.txt; then
               LINES=$(wc -l < /tmp/nuotao_migration_dryrun.sql)
               echo "[staging] migration dry-run OK ($LINES lines SQL generated)"
             else
