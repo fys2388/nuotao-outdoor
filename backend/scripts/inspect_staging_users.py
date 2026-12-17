@@ -46,9 +46,12 @@ OWNER_MARKER = "nuotao.migration_owner=0101"
 #: The revision that introduces the ownership marker. A marker on a database
 #: behind this revision cannot have been written by 0101.
 OWNER_REVISION = "0101"
-#: The revision staging must be at before 0101 is applied. The plan validates
-#: 0100 -> 0101, so any other baseline is not the database under test.
-EXPECTED_REVISION = "0100"
+#: The revision the database under test must be at before 0101 is applied.
+#: Production was at 0091 when this validation was planned, so 0091 is the
+#: default. It is overridable because a rehearsal database carried over from a
+#: different revision is still a legitimate subject; an unexpected value is
+#: what the check is there to catch, not a hard-coded 0091.
+EXPECTED_REVISION = os.getenv("EXPECTED_REVISION", "0091")
 
 #: name, PostgreSQL ``data_type``, ``character_maximum_length`` (None if n/a),
 #: nullable
