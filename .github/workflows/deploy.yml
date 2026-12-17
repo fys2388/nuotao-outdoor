@@ -82,29 +82,37 @@ jobs:
           script: |
             set -e
             STAGE=/opt/nuotao-ai-os/staging
-            echo "=== [staging] syncing code to $STAGE ==="
+            SRC=/opt/nuotao-ai-os/.stage-src
+            echo "=== [staging] fetching ${{ github.ref_name }} ==="
             mkdir -p "$STAGE"
 
-            # Pull latest code from GitHub first (staging must validate new code, not old production)
-            cd /opt/nuotao-ai-os
-            git fetch --prune origin ${{ github.ref_name }}
-            git reset --hard origin/${{ github.ref_name }}
-            echo "[staging] pulled latest code: $(git log -1 --format='%h %s')"
+            # Validate a throwaway checkout, never the running tree.
+            #
+            # This block used to run `git reset --hard` inside /opt/nuotao-ai-os.
+            # On a host that IS a git checkout that rewrites the production files
+            # before a single validation has run; on this host, which is deployed
+            # as plain files, it simply failed with "not a git repository" and
+            # blocked the whole pipeline. Cloning elsewhere avoids both.
+            #
+            # The repository is public, so no credential is needed on the server.
+            rm -rf "$SRC"
+            git clone --quiet --depth 1 --branch "${{ github.ref_name }}" \
+              "https://github.com/${{ github.repository }}.git" "$SRC"
+            echo "[staging] checked out $(git -C "$SRC" log -1 --format='%h %s')"
 
-            cd /opt/nuotao-ai-os
             if command -v rsync >/dev/null 2>&1; then
               rsync -a --delete \
                 --exclude .git --exclude backend/.env --exclude backend/.venv \
                 --exclude frontend/node_modules --exclude backend/alembic/versions/*.pyc \
                 --exclude '/staging' \
-                ./ "$STAGE/"
+                "$SRC"/ "$STAGE/"
               echo "[staging] synced via rsync"
             else
               echo "[staging] rsync not available, using tar pipe fallback"
               rm -rf "$STAGE"/*
               tar --exclude='./.git' --exclude='./backend/.env' --exclude='./backend/.venv' \
                   --exclude='./frontend/node_modules' --exclude='./staging' \
-                  -cf - . | tar -xf - -C "$STAGE/"
+                  -cf - -C "$SRC" . | tar -xf - -C "$STAGE/"
               echo "[staging] synced via tar pipe"
             fi
             if [ ! -f "$STAGE/backend/pyproject.toml" ]; then
