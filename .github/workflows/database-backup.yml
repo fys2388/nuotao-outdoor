@@ -25,55 +25,89 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           port: 22
+          envs: RETENTION_DAYS
           script: |
-            cd /opt/nuotao
-            
-            # 创建备份目录
-            mkdir -p /opt/nuotao/backups
-            
-            # 加载环境变量
-            if [ -f /opt/nuotao/.env ]; then
-                set -a
-                source /opt/nuotao/.env
-                set +a
+            # The application lives in /opt/nuotao-ai-os; the older /opt/nuotao
+            # path only exists on the retired host, so pointing pg_dump at it
+            # silently produced an empty or misconfigured run.
+            set -euo pipefail
+
+            APP_DIR=/opt/nuotao-ai-os
+            BACKUP_DIR="${APP_DIR}/backups"
+            RETENTION_DAYS="${RETENTION_DAYS:-7}"
+
+            if [ ! -f "${APP_DIR}/.env" ]; then
+                echo "FATAL: ${APP_DIR}/.env not found; cannot read database credentials" >&2
+                exit 1
             fi
-            
-            # 执行备份
+
+            # shellcheck disable=SC1091
+            set -a
+            . "${APP_DIR}/.env"
+            set +a
+
+            mkdir -p "${BACKUP_DIR}"
+
             TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-            BACKUP_FILE="/opt/nuotao/backups/nuotao_${TIMESTAMP}.sql.gz"
-            
+            BACKUP_FILE="${BACKUP_DIR}/nuotao_${TIMESTAMP}.sql.gz"
+
             echo "=== 数据库备份开始: $(date) ==="
             echo "备份文件: ${BACKUP_FILE}"
-            
-            # 使用 pg_dump 备份
-            PGPASSWORD="${POSTGRES_PASSWORD:-nuotao}" pg_dump \
-                -h "${POSTGRES_HOST:-localhost}" \
-                -p "${POSTGRES_PORT:-5432}" \
-                -U "${POSTGRES_USER:-nuotao}" \
-                -d "${POSTGRES_DB:-nuotao}" \
+
+            PG_CONTAINER=nuotao-ai-os-postgres-1
+
+            if ! docker inspect -f '{{.State.Running}}' "${PG_CONTAINER}" 2>/dev/null | grep -q true; then
+                echo "FATAL: ${PG_CONTAINER} is not running" >&2
+                exit 1
+            fi
+            if ! docker exec "${PG_CONTAINER}" pg_isready -U nuotao -d nuotao; then
+                echo "FATAL: PostgreSQL is not accepting connections" >&2
+                exit 1
+            fi
+
+            # Dump with the container's own client, not the host's. The host ships
+            # PostgreSQL 18 while the server runs 16, and a newer pg_dump emits
+            # settings such as transaction_timeout that 16 rejects -- the dump
+            # would be unreadable exactly when it is needed.
+            DUMPER=$(docker exec "${PG_CONTAINER}" pg_dump --version | awk '{print $NF}' | cut -d. -f1)
+            SERVER=$(docker exec "${PG_CONTAINER}" psql -U nuotao -d nuotao -tAc 'show server_version' | cut -d. -f1)
+            echo "pg_dump major: ${DUMPER}; server major: ${SERVER}"
+            if [ "${DUMPER}" != "${SERVER}" ]; then
+                echo "FATAL: pg_dump ${DUMPER} does not match server ${SERVER}; the dump may not restore" >&2
+                exit 1
+            fi
+
+            # pipefail makes a failed pg_dump fail the whole pipeline; without it
+            # the status came from gzip and a truncated dump looked successful.
+            docker exec "${PG_CONTAINER}" pg_dump \
+                -U nuotao \
+                -d nuotao \
                 --format=plain \
                 --no-owner \
                 --no-acl \
-                2>/tmp/pg_dump_error.log | gzip > "${BACKUP_FILE}"
-            
-            # 检查备份结果
-            if [ $? -eq 0 ] && [ -f "${BACKUP_FILE}" ] && [ -s "${BACKUP_FILE}" ]; then
-                BACKUP_SIZE=$(du -h "${BACKUP_FILE}" | cut -f1)
-                echo "备份成功: ${BACKUP_FILE} (${BACKUP_SIZE})"
-            else
-                echo "备份失败!"
-                cat /tmp/pg_dump_error.log
+                | gzip > "${BACKUP_FILE}"
+
+            if [ ! -s "${BACKUP_FILE}" ]; then
+                echo "FATAL: backup file is missing or empty: ${BACKUP_FILE}" >&2
                 exit 1
             fi
-            
-            # 清理 7 天前的备份
-            echo "清理 7 天前的备份..."
-            find /opt/nuotao/backups -name "nuotao_*.sql.gz" -type f -mtime +7 -delete -print
-            
-            # 列出当前备份
+            if ! gzip -t "${BACKUP_FILE}"; then
+                echo "FATAL: backup file is not a valid gzip stream: ${BACKUP_FILE}" >&2
+                exit 1
+            fi
+
+            BACKUP_SIZE=$(du -h "${BACKUP_FILE}" | cut -f1)
+            echo "备份成功: ${BACKUP_FILE} (${BACKUP_SIZE})"
+
+            echo "清理 ${RETENTION_DAYS} 天前的备份..."
+            find "${BACKUP_DIR}" -name "nuotao_*.sql.gz" -type f \
+                -mtime +"${RETENTION_DAYS}" -delete -print
+
             echo ""
             echo "=== 当前备份列表 ==="
-            ls -lh /opt/nuotao/backups/nuotao_*.sql.gz 2>/dev/null || echo "无备份文件"
-            
+            ls -lh "${BACKUP_DIR}"/nuotao_*.sql.gz 2>/dev/null || echo "无备份文件"
+
             echo ""
             echo "=== 数据库备份完成: $(date) ==="
+        env:
+          RETENTION_DAYS: ${{ inputs.retention_days || '7' }}
