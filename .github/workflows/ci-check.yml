@@ -163,6 +163,13 @@ jobs:
           PGPASSWORD=nuotao psql -h localhost -p 5432 -U nuotao -d nuotao_test \
             -c "CREATE DATABASE nuotao_mig OWNER nuotao;"
       - name: Dual-connection concurrent approval tests (real row locks)
+        # db_guard refuses to reset a schema unless the run opts in explicitly
+        # and names the disposable database it expects. Both point at the
+        # throwaway service container, so the opt-in is safe here and the test
+        # fails closed anywhere it is not set.
+        env:
+          ALLOW_SCHEMA_RESET: '1'
+          EXPECTED_TEST_DATABASE: nuotao_test
         run: pytest tests/test_concurrency_approval_postgres.py -q --no-header -p no:warnings
       # M4.2.0 P0-2: the SQLite job cannot validate real migrations either. Run the
       # full Alembic upgrade/downgrade round-trip for 0090/0091 against a dedicated
@@ -171,6 +178,8 @@ jobs:
       - name: Alembic migration upgrade/downgrade round-trip (real PostgreSQL)
         env:
           TEST_DATABASE_URL: postgresql+asyncpg://nuotao:nuotao@localhost:5432/nuotao_mig
+          ALLOW_SCHEMA_RESET: '1'
+          EXPECTED_TEST_DATABASE: nuotao_mig
         run: pytest tests/test_m420_t05_pg_migration.py -q --no-header -p no:warnings
 
   frontend:
