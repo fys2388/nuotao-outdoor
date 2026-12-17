@@ -147,31 +147,16 @@ jobs:
               exit 1
             fi
 
-            echo "=== [staging] frontend build validation ==="
-            # 4GB 机器上前端构建峰值内存易触发 OOM killer，幂等补 2GB swap 兜底（失败不阻断）
-            (
-              if [ "$(id -u)" = 0 ]; then
-                if ! swapon --show 2>/dev/null | grep -q .; then
-                  (fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none)
-                  chmod 600 /swapfile
-                  mkswap /swapfile >/dev/null
-                  swapon /swapfile
-                  echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
-                  echo "[swap] created 2G /swapfile"
-                else
-                  echo "[swap] already active: $(swapon --show --noheadings 2>/dev/null | wc -l) device(s)"
-                fi
-              else
-                echo "[swap] not root, skipping swapfile creation"
-              fi
-            ) || echo "[swap] setup failed (non-fatal)"
-            free -m | head -2 || true
-            cd "$STAGE/frontend"
-            npm install --silent
-            # 限制 Node 堆内存，避免 OOM killer 杀构建进程
-            export NODE_OPTIONS="--max-old-space-size=2048"
-            npm run build
-            echo "[staging] frontend build OK"
+            echo "=== [staging] frontend build validation: delegated to ci-gate ==="
+            # The frontend is already built by the `Frontend · build` job in
+            # ci-gate. Rebuilding it here is what took production down on
+            # 2026-12-17: this host has 1.9 GB of RAM and no swap, so
+            # `npm run build` pushed the machine into the OOM killer, which
+            # killed nuotao-backend and nuotao-agent-worker. The 2 GB swapfile
+            # attempt below used to sit here as the guard, but swapon fails on
+            # this host and the failure was swallowed, so it never guarded
+            # anything. Skipping the build is the guard that actually holds.
+            echo "[staging] frontend build skipped; the server has no memory headroom for it"
 
             echo "=== [staging] nginx template syntax check ==="
             if [ -f "$STAGE/infra/nginx/console.conf" ]; then
