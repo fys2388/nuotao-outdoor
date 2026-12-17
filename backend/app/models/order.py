@@ -78,6 +78,18 @@ class Order(Base, TimestampMixin, WorkspaceMixin):
             "external_order_id",
             name="uq_orders_workspace_source_external",
         ),
+        # order_status_history references orders on (workspace_id, id), and
+        # PostgreSQL only accepts a composite foreign key when the referenced
+        # columns carry a unique constraint. Migration 0098 creates this one, so
+        # a database built from migrations worked while a database built from
+        # Base.metadata (the concurrency job) failed at create_all with
+        # "no unique constraint matching given keys". Declaring it here keeps
+        # the two descriptions of the schema identical.
+        UniqueConstraint(
+            "workspace_id",
+            "id",
+            name="uq_orders_workspace_id_id",
+        ),
     )
 
     items: Mapped[list["OrderItem"]] = relationship(

@@ -67,6 +67,11 @@ jobs:
           POSTGRES_USER: nuotao
           POSTGRES_PASSWORD: nuotao
           POSTGRES_DB: nuotao_parity
+          # Same reason as postgres-concurrency: the postgres:16 image has been
+          # rejecting the password intermittently on hosted runners, and this
+          # database holds nothing but a throwaway schema. Trust auth removes
+          # that flake without weakening anything that matters.
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-
@@ -86,6 +91,19 @@ jobs:
           cache: 'pip'
       - name: Install dependencies
         run: pip install -e ".[dev]"
+      - name: Wait for PostgreSQL and verify the job credentials
+        # The service health check proves the server accepts connections, but not
+        # that the password this job passes is the one it was created with. Check
+        # both here so a credential mismatch reads as itself instead of surfacing
+        # as an alembic traceback several steps later.
+        run: |
+          for i in $(seq 1 30); do
+            if PGPASSWORD=nuotao pg_isready -h localhost -p 5432 -U nuotao; then break; fi
+            sleep 2
+          done
+          PGPASSWORD=nuotao psql -h localhost -p 5432 -U nuotao -d nuotao_parity \
+            -v ON_ERROR_STOP=1 \
+            -c "select current_database() as db, current_user as usr;"
       - name: Apply every migration to an empty database
         run: alembic upgrade head
       - name: Compare model tables with the migrated schema
