@@ -77,6 +77,27 @@ def _postgres_url() -> str | None:
     return None
 
 
+def _dsn_for(db: str) -> str:
+    """Build a plain DSN for one database on the test server.
+
+    Derived from TEST_DATABASE_URL rather than hard-coded: the ephemeral server
+    allocates its own port, so a fixed number only works on whichever machine
+    happened to get it.
+    """
+    base = _postgres_url()
+    assert base, "TEST_DATABASE_URL must point at PostgreSQL for this test"
+    for prefix in (
+        "postgresql+asyncpg://",
+        "postgresql+psycopg://",
+        "postgresql+psycopg2://",
+    ):
+        if base.startswith(prefix):
+            base = "postgresql://" + base[len(prefix) :]
+            break
+    head, _, _ = base.rpartition("/")
+    return head + "/" + db
+
+
 # --------------------------------------------------------------------------- #
 # static checks                                                               #
 # --------------------------------------------------------------------------- #
@@ -633,9 +654,14 @@ _ROW = (
 
 
 def _scratch(name: str):
-    """Create an empty database already stamped at 0100."""
+    """Create an empty database stamped at the baseline the preflight expects.
+
+    Read from the script rather than hard-coded: the preflight decides what
+    counts as a valid starting point, and the fixtures must agree with it.
+    """
+    baseline = _load_inspector().EXPECTED_REVISION
     db_url = asyncio.run(_recreate_database(name))
-    assert _alembic(db_url, "upgrade", "0100").returncode == 0
+    assert _alembic(db_url, "upgrade", baseline).returncode == 0
     return db_url
 
 
@@ -759,14 +785,16 @@ def test_an_ambiguous_revision_is_reported():
     """LIMIT 1 would hide a second row; the report must show both."""
     db = "oms_test_users0101_rev"
     db_url = _scratch(db)
+    expected = _load_inspector().EXPECTED_REVISION
+    extra = "9999" if expected != "9999" else "9998"
     try:
         _execute(
             db_url,
-            "insert into alembic_version values ('0099')",
+            f"insert into alembic_version values ('{extra}')",
             f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
         )
         report = _inspect(db_url)
-        assert sorted(report["alembic_revisions"]) == ["0099", "0100"]
+        assert sorted(report["alembic_revisions"]) == sorted([expected, extra])
         assert report["blocked"] is True
         assert "ambiguous_revision" in [i["code"] for i in report["blocking"]]
     finally:
@@ -796,10 +824,15 @@ def test_an_owner_marker_that_predates_0101_is_rejected():
 def test_revision_must_be_present_and_be_the_expected_baseline():
     """P1-2: an unknown migration baseline must never read as "all clear".
 
-    The staging run validates 0100 -> 0101, so a database at any other revision
-    is not the database under test.
+    The preflight accepts exactly one starting revision — by default 0091, the
+    revision production sat at when this validation was planned. Anything else
+    means the database is not the one under test.
     """
     table = f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})"
+    expected = _load_inspector().EXPECTED_REVISION
+    # A revision that can never equal the accepted baseline, whichever value the
+    # default takes.
+    wrong = "9999" if expected != "9999" else "9998"
     cases = {
         # name: (extra SQL, expected blocking code)
         "missing": ([table], "missing_revision_table"),
@@ -807,7 +840,7 @@ def test_revision_must_be_present_and_be_the_expected_baseline():
         "old": (
             [
                 "create table alembic_version (version_num varchar(32) not null primary key)",
-                "insert into alembic_version values ('0099')",
+                f"insert into alembic_version values ('{wrong}')",
                 table,
             ],
             "unexpected_revision",
@@ -817,7 +850,7 @@ def test_revision_must_be_present_and_be_the_expected_baseline():
     for name, (statements, code) in cases.items():
         db = f"oms_test_users0101_rev_{name}"
         asyncio.run(_recreate_database(db))
-        db_url = "postgresql://" + f"postgres:@127.0.0.1:53078/{db}"
+        db_url = _dsn_for(db)
         try:
             _execute(db_url, *statements)
             report = _inspect(db_url)
@@ -836,7 +869,7 @@ def test_revision_must_be_present_and_be_the_expected_baseline():
         _execute(db_url, table)
         report = _inspect(db_url)
         assert report["blocked"] is False
-        assert report["alembic_revisions"] == ["0100"]
+        assert report["alembic_revisions"] == [expected]
     finally:
         asyncio.run(_recreate_database(db))
 
@@ -852,7 +885,8 @@ def test_search_path_cannot_redirect_the_inspection():
     """
     db = "oms_test_users0101_shadow"
     asyncio.run(_recreate_database(db))
-    dsn = "postgresql://" + f"postgres:@127.0.0.1:53078/{db}"
+    dsn = _dsn_for(db)
+    expected = _load_inspector().EXPECTED_REVISION
     try:
         _execute(
             dsn,
@@ -861,12 +895,12 @@ def test_search_path_cannot_redirect_the_inspection():
             "insert into shadow.alembic_version values ('0099')",
             "create table shadow.users (id uuid primary key)",
             "create table alembic_version (version_num varchar(32) not null primary key)",
-            "insert into alembic_version values ('0100')",
+            f"insert into alembic_version values ('{expected}')",
             f"create table users ({_BASE_COLUMNS}, {_MFA_COLUMNS_SQL})",
         )
         report = _inspect(dsn + "?options=-csearch_path%3Dshadow%2Cpublic")
         assert report["blocked"] is False, report["blocking"]
-        assert report["alembic_revisions"] == ["0100"]
+        assert report["alembic_revisions"] == [expected]
         assert report["situation"] == "S-B"
         # Reading the decoy would have reported a stale baseline and a table
         # with only one column.
