@@ -54,19 +54,32 @@ jobs:
             echo "=== 数据库备份开始: $(date) ==="
             echo "备份文件: ${BACKUP_FILE}"
 
-            # PostgreSQL runs in a container published on 127.0.0.1, so name the
-            # address explicitly instead of letting "localhost" resolve to ::1.
-            if ! PGPASSWORD="${POSTGRES_PASSWORD}" pg_isready \
-                    -h 127.0.0.1 -p 5432 -U nuotao -d nuotao; then
-                echo "FATAL: PostgreSQL is not accepting connections on 127.0.0.1:5432" >&2
+            PG_CONTAINER=nuotao-ai-os-postgres-1
+
+            if ! docker inspect -f '{{.State.Running}}' "${PG_CONTAINER}" 2>/dev/null | grep -q true; then
+                echo "FATAL: ${PG_CONTAINER} is not running" >&2
+                exit 1
+            fi
+            if ! docker exec "${PG_CONTAINER}" pg_isready -U nuotao -d nuotao; then
+                echo "FATAL: PostgreSQL is not accepting connections" >&2
+                exit 1
+            fi
+
+            # Dump with the container's own client, not the host's. The host ships
+            # PostgreSQL 18 while the server runs 16, and a newer pg_dump emits
+            # settings such as transaction_timeout that 16 rejects -- the dump
+            # would be unreadable exactly when it is needed.
+            DUMPER=$(docker exec "${PG_CONTAINER}" pg_dump --version | grep -oE '[0-9]+')
+            SERVER=$(docker exec "${PG_CONTAINER}" psql -U nuotao -d nuotao -tAc 'show server_version' | cut -d. -f1)
+            echo "pg_dump major: ${DUMPER}; server major: ${SERVER}"
+            if [ "${DUMPER}" != "${SERVER}" ]; then
+                echo "FATAL: pg_dump ${DUMPER} does not match server ${SERVER}; the dump may not restore" >&2
                 exit 1
             fi
 
             # pipefail makes a failed pg_dump fail the whole pipeline; without it
             # the status came from gzip and a truncated dump looked successful.
-            PGPASSWORD="${POSTGRES_PASSWORD}" pg_dump \
-                -h 127.0.0.1 \
-                -p 5432 \
+            docker exec "${PG_CONTAINER}" pg_dump \
                 -U nuotao \
                 -d nuotao \
                 --format=plain \
