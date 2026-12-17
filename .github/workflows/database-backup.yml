@@ -69,7 +69,7 @@ jobs:
             # PostgreSQL 18 while the server runs 16, and a newer pg_dump emits
             # settings such as transaction_timeout that 16 rejects -- the dump
             # would be unreadable exactly when it is needed.
-            DUMPER=$(docker exec "${PG_CONTAINER}" pg_dump --version | grep -oE '[0-9]+')
+            DUMPER=$(docker exec "${PG_CONTAINER}" pg_dump --version | awk '{print $NF}' | cut -d. -f1)
             SERVER=$(docker exec "${PG_CONTAINER}" psql -U nuotao -d nuotao -tAc 'show server_version' | cut -d. -f1)
             echo "pg_dump major: ${DUMPER}; server major: ${SERVER}"
             if [ "${DUMPER}" != "${SERVER}" ]; then
