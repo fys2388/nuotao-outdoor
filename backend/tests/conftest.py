@@ -95,15 +95,14 @@ async def db_engine():
                 for table in Base.metadata.sorted_tables
                 if table.name != "order_status_history"
             ]
+            # orders now declares uq_orders_workspace_id_id itself: it has to,
+            # or a model-built database cannot create order_status_history's
+            # composite foreign key. The explicit ALTER that used to stand in
+            # for that declaration would now collide with the constraint
+            # create_all emits, so the ordering below is all that is needed.
             await conn.run_sync(
                 lambda sync_conn: Base.metadata.create_all(
                     sync_conn, tables=without_history
-                )
-            )
-            await conn.execute(
-                text(
-                    "ALTER TABLE orders ADD CONSTRAINT "
-                    "uq_orders_workspace_id_id UNIQUE (workspace_id, id)"
                 )
             )
             await conn.run_sync(
