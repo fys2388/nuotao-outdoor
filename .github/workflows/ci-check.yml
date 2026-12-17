@@ -45,6 +45,70 @@ jobs:
           pip install pip-audit -q
           pip-audit --desc on || true
 
+  schema-parity:
+    name: Backend · schema parity (models vs migrations)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    # The two schema descriptions in this repo — Base.metadata and
+    # alembic/versions — must not drift. They did: operation_logs was registered
+    # on the metadata but no migration created it, so a database built from
+    # migrations alone lacked a table the order status path writes to, while the
+    # SQLite job (which builds from models) stayed green.
+    #
+    # This job provisions an empty PostgreSQL database, applies every revision,
+    # then compares the result against the model tables. A difference that is not
+    # on the investigated allow-list fails the build.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nuotao
+          POSTGRES_PASSWORD: nuotao
+          POSTGRES_DB: nuotao_parity
+          # Same reason as postgres-concurrency: the postgres:16 image has been
+          # rejecting the password intermittently on hosted runners, and this
+          # database holds nothing but a throwaway schema. Trust auth removes
+          # that flake without weakening anything that matters.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nuotao"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      JWT_SECRET_KEY: ${{ secrets.CI_TEST_JWT_KEY }}
+      DATABASE_URL: postgresql+asyncpg://nuotao:nuotao@localhost:5432/nuotao_parity
+      SCHEMA_PARITY_DATABASE_URL: postgresql+asyncpg://nuotao:nuotao@localhost:5432/nuotao_parity
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Wait for PostgreSQL and verify the job credentials
+        # The service health check proves the server accepts connections, but not
+        # that the password this job passes is the one it was created with. Check
+        # both here so a credential mismatch reads as itself instead of surfacing
+        # as an alembic traceback several steps later.
+        run: |
+          for i in $(seq 1 30); do
+            if PGPASSWORD=nuotao pg_isready -h localhost -p 5432 -U nuotao; then break; fi
+            sleep 2
+          done
+          PGPASSWORD=nuotao psql -h localhost -p 5432 -U nuotao -d nuotao_parity \
+            -v ON_ERROR_STOP=1 \
+            -c "select current_database() as db, current_user as usr;"
+      - name: Apply every migration to an empty database
+        run: alembic upgrade head
+      - name: Compare model tables with the migrated schema
+        run: python scripts/check_schema_parity.py
+
   postgres-concurrency:
     name: Backend · PostgreSQL dual-connection concurrency
     runs-on: ubuntu-latest
@@ -64,6 +128,9 @@ jobs:
           POSTGRES_USER: nuotao
           POSTGRES_PASSWORD: nuotao
           POSTGRES_DB: nuotao_test
+          # CI test DB only: trust auth avoids intermittent password-auth failures
+          # from postgres:16 image/runner changes (password auth is not needed for CI).
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-
@@ -99,6 +166,13 @@ jobs:
           PGPASSWORD=nuotao psql -h localhost -p 5432 -U nuotao -d nuotao_test \
             -c "CREATE DATABASE nuotao_mig OWNER nuotao;"
       - name: Dual-connection concurrent approval tests (real row locks)
+        # db_guard refuses to reset a schema unless the run opts in explicitly
+        # and names the disposable database it expects. Both point at the
+        # throwaway service container, so the opt-in is safe here and the test
+        # fails closed anywhere it is not set.
+        env:
+          ALLOW_SCHEMA_RESET: '1'
+          EXPECTED_TEST_DATABASE: nuotao_test
         run: pytest tests/test_concurrency_approval_postgres.py -q --no-header -p no:warnings
       # M4.2.0 P0-2: the SQLite job cannot validate real migrations either. Run the
       # full Alembic upgrade/downgrade round-trip for 0090/0091 against a dedicated
@@ -107,6 +181,8 @@ jobs:
       - name: Alembic migration upgrade/downgrade round-trip (real PostgreSQL)
         env:
           TEST_DATABASE_URL: postgresql+asyncpg://nuotao:nuotao@localhost:5432/nuotao_mig
+          ALLOW_SCHEMA_RESET: '1'
+          EXPECTED_TEST_DATABASE: nuotao_mig
         run: pytest tests/test_m420_t05_pg_migration.py -q --no-header -p no:warnings
 
   frontend:

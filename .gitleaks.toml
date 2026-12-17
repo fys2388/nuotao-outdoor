@@ -26,4 +26,13 @@ regexes = [
     '''\Aci-test-jwt-secret-0000000000000000000000000000\z''',
     '''\Aci-test-app-secret-00000000000000000000000000\z''',
     '''\Aci-test-only-not-for-production\z''',
+
+    # --- Fictional values quoted in redaction-pattern documentation ---
+    # docs/chatgpt/PR81-POST-CANCEL-READONLY-VERIFICATION-R3.md tabulates how
+    # the log redactor rewrites secrets. The inputs it quotes are invented
+    # examples (sk-1234567890, ghp_abcdef123456), not credentials, but they are
+    # shaped like the real thing and gitleaks flags them. Anchored to the exact
+    # strings so no other value in that file is exempted.
+    '''\Ask-1234567890\z''',
+    '''\Aghp_abcdef123456\z''',
 ]

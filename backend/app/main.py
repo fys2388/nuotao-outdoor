@@ -42,6 +42,7 @@ from app.core.tracing import (
     reset_trace_id,
     set_trace_id,
 )
+from app.services.order_status_service import OrderStatusError
 
 setup_logging()
 
@@ -236,6 +237,24 @@ async def _workspace_access_error_handler(request: Request, exc: WorkspaceAccess
         status_code=403,
         media_type="application/json",
         content=json.dumps({"detail": str(exc), "code": "WORKSPACE_ACCESS"}),
+    )
+
+
+@app.exception_handler(OrderStatusError)
+async def _order_status_error_handler(
+    request: Request, exc: OrderStatusError
+) -> Response:
+    """Map an order-status failure to the status it declares.
+
+    The service owns the mapping (``http_status`` on each error), so the API
+    layer never re-implements a business rule: 409 for a rejected transition or
+    a stale/duplicated request, 404 for an absent or foreign-workspace order,
+    422 for a bad status or missing business input, 403 for a non-human actor.
+    """
+    return Response(
+        status_code=exc.http_status,
+        media_type="application/json",
+        content=json.dumps({"detail": str(exc), "code": exc.code}),
     )
 
 

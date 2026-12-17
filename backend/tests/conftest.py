@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import logging
+import os
 import sys
 import types
 from datetime import UTC, datetime
@@ -11,6 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -62,19 +64,59 @@ from app.api.v1.endpoints.auth import get_current_user, get_current_workspace_id
 from app.core.database import Base, get_db
 from app.core.workspace import DEFAULT_WORKSPACE_ID
 from app.main import app
+from app.models.order_status_history import OrderStatusHistory
 from app.models.user import User
 from app.schemas.user import UserResponse
+from tests import db_guard
 
 
 @pytest.fixture()
 async def db_engine():
-    """In-memory SQLite engine with all models created (no external deps)."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        poolclass=StaticPool,
-    )
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    """Engine for the test database.
+
+    Defaults to in-memory SQLite so the suite needs no external service. When
+    ``TEST_DATABASE_URL`` is set the same fixtures run against that PostgreSQL
+    database, which is how the persistence- and concurrency-sensitive cases are
+    verified. The schema is recreated per test either way, so the two modes stay
+    isolated.
+    """
+    url = os.environ.get("TEST_DATABASE_URL")
+    if url:
+        engine = create_async_engine(url)
+        # Destructive setup goes through the shared guard: it refuses unless
+        # the target is a declared disposable database, and it resets only the
+        # dedicated test schema rather than the whole public schema.
+        async with db_guard.open_test_schema(engine, url) as decision, engine.begin() as conn:
+            await conn.execute(
+                text(f'SET search_path TO "{decision.schema}"')
+            )
+            without_history = [
+                table
+                for table in Base.metadata.sorted_tables
+                if table.name != "order_status_history"
+            ]
+            # orders now declares uq_orders_workspace_id_id itself: it has to,
+            # or a model-built database cannot create order_status_history's
+            # composite foreign key. The explicit ALTER that used to stand in
+            # for that declaration would now collide with the constraint
+            # create_all emits, so the ordering below is all that is needed.
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(
+                    sync_conn, tables=without_history
+                )
+            )
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(
+                    sync_conn, tables=[OrderStatusHistory.__table__]
+                )
+            )
+    else:
+        engine = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            poolclass=StaticPool,
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
     yield engine
     await engine.dispose()
 
