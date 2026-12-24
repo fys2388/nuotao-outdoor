@@ -703,9 +703,30 @@ jobs:
             set -e
             cd /opt/nuotao-ai-os
 
-            # Pull latest code first (the deploy script itself is part of the repo)
-            git fetch --prune origin ${{ github.ref_name }}
-            git reset --hard origin/${{ github.ref_name }}
+            # ★ 这台部署主机把生产目录当「纯文件树」管理，/opt/nuotao-ai-os 里没有 .git
+            #   （见 stage-validate 里同样的注释）。原来无条件 git fetch 会直接
+            #   "fatal: not a git repository" 并以 128 退出。
+            #   有 .git 时照旧走 git；没有时改用 stage-validate 已同步好的 staging 树，
+            #   覆盖同步且保留 backend/.venv、frontend/node_modules 等运行态目录。
+            if [ -d .git ]; then
+              git fetch --prune origin ${{ github.ref_name }}
+              git reset --hard origin/${{ github.ref_name }}
+              echo "[deploy] updated via git"
+            else
+              STAGE=/opt/nuotao-ai-os/staging
+              if [ ! -d "$STAGE/backend" ]; then
+                echo "ERROR: staging tree missing at $STAGE - stage-validate should have populated it"
+                exit 1
+              fi
+              echo "[deploy] /opt/nuotao-ai-os is not a git checkout - syncing from $STAGE"
+              rsync -a \
+                --exclude 'staging/' \
+                --exclude '.git/' \
+                --exclude 'backend/.venv/' \
+                --exclude 'frontend/node_modules/' \
+                "$STAGE"/ /opt/nuotao-ai-os/
+              echo "[deploy] synced from staging"
+            fi
 
             # Make deploy script executable and run it
             chmod +x infra/deploy-production.sh
