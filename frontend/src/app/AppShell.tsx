@@ -139,12 +139,12 @@ export default function AppShell() {
 
   const openKeys = useMemo(() => {
     return navigationGroups
-      .filter((group) => group.children.some((item) => item.key === currentItem?.key))
+      .filter((group) => (group.children ?? []).some((item) => item.key === currentItem?.key))
       .map((group) => group.key)
   }, [currentItem?.key])
 
   const handleMenuClick: MenuProps['onClick'] = ({ key }) => {
-    const target = [...standaloneTopItems, ...navigationGroups.flatMap((group) => group.children), ...standaloneGovernanceItems]
+    const target = [...standaloneTopItems, ...navigationGroups.flatMap((group) => group.children ?? []), ...standaloneGovernanceItems]
       .find((item) => item.key === key)
     if (target) navigate(target.path)
   }
