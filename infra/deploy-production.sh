@@ -143,7 +143,14 @@ DB_VAL=""
 #   历史上 ROOT_ENV / backend/.env 里的密码可能早已被污染（正是后端启动失败的原因），
 #   不验证就会把错值原样写回并让后端重启后继续失败。
 _verify_db() {
-  /opt/nuotao-ai-os/backend/.venv/bin/python -c "import asyncio,asyncpg,sys,urllib.parse as u;p=u.urlparse(sys.argv[1].replace('postgresql+asyncpg://','postgresql://'));c=asyncio.run(asyncpg.connect(host=p.hostname or 'localhost',port=p.port or 5432,user=p.username,password=p.password,database=(p.path or '/nuotao').lstrip('/') or 'nuotao'));asyncio.run(c.close())" "$1" >/dev/null 2>&1
+  # ★ 不能只返回 true/false：必须区分「密码错」和「环境错（asyncpg 缺失/venv 坏）」。
+  #   否则会把「验证器本身坏了」误判成「所有密码都错了」，从而跳过真正的修复分支。
+  _VDB_ERR=$(
+    /opt/nuotao-ai-os/backend/.venv/bin/python -c "import asyncio,asyncpg,sys,urllib.parse as u;p=u.urlparse(sys.argv[1].replace('postgresql+asyncpg://','postgresql://'));c=asyncio.run(asyncpg.connect(host=p.hostname or 'localhost',port=p.port or 5432,user=p.username,password=p.password,database=(p.path or '/nuotao').lstrip('/') or 'nuotao'));asyncio.run(c.close())" "$1" 2>&1
+  ) && return 0
+  # 只保留最后一行，避免刷屏
+  _VDB_ERR=$(printf '%s\n' "$_VDB_ERR" | tail -1)
+  return 1
 }
 _read_db() {
   grep '^DATABASE_URL=' "$1" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d ' ' | tr -d '"' | tr -d "'"
@@ -154,7 +161,7 @@ if [ -z "$DB_VAL" ] && [ -f "$ROOT_ENV" ]; then
   if [ -n "$C" ] && _verify_db "$C"; then
     DB_VAL="$C"; echo "[db] DATABASE_URL from $ROOT_ENV (verified)"
   elif [ -n "$C" ]; then
-    echo "[db]   $ROOT_ENV rejected by asyncpg"
+    echo "[db]   $ROOT_ENV rejected: $_VDB_ERR"
   fi
 fi
 # ② backend/.env
@@ -163,7 +170,7 @@ if [ -z "$DB_VAL" ] && [ -f "$ENV_FILE" ]; then
   if [ -n "$C" ] && _verify_db "$C"; then
     DB_VAL="$C"; echo "[db] DATABASE_URL from $ENV_FILE (verified)"
   elif [ -n "$C" ]; then
-    echo "[db]   $ENV_FILE rejected by asyncpg"
+    echo "[db]   $ENV_FILE rejected: $_VDB_ERR"
   fi
 fi
 # ③ 所有备份（新→旧）
@@ -173,8 +180,14 @@ if [ -z "$DB_VAL" ]; then
     if [ -n "$C" ] && _verify_db "$C"; then
       DB_VAL="$C"; echo "[db] DATABASE_URL from backup $BAK (verified)"; break
     fi
-    [ -n "$C" ] && echo "[db]   backup $BAK rejected"
+    [ -n "$C" ] && echo "[db]   backup $BAK rejected: $_VDB_ERR"
   done
+fi
+# ★ 若四个来源全被拒，先确认验证器本身没坏（hotfix-env 会重建 .venv，
+#   可能把 asyncpg 一起弄丢，届时所有来源都会被「拒绝」，掩盖真实原因）。
+if [ -z "$DB_VAL" ]; then
+  _VDB_IMPORT=$(/opt/nuotao-ai-os/backend/.venv/bin/python -c 'import asyncpg;print("asyncpg", asyncpg.__version__)' 2>&1 | tail -1)
+  echo "[db] verifier check: $_VDB_IMPORT"
 fi
 # ④ 后端运行进程环境
 if [ -z "$DB_VAL" ]; then
