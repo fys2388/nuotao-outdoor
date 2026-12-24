@@ -124,6 +124,18 @@ export default function AgentSuggestionsPage() {
   const [actionRiskFilter, setActionRiskFilter] = useState<string>('all')
   const [selectedActionKeys, setSelectedActionKeys] = useState<React.Key[]>([])
 
+  // ★ 修复：后端可能返回 { items: [...] } / { items: null } / 直接数组 / 其他对象。
+  //   旧写法 `payload.items || payload || []` 在 payload 是对象时会得到对象，
+  //   后续 .filter()/.some() 直接抛 TypeError（生产报错 B.filter is not a function）。
+  const asList = <T,>(payload: unknown): T[] => {
+    if (Array.isArray(payload)) return payload as T[]
+    if (payload && typeof payload === 'object') {
+      const items = (payload as { items?: unknown }).items
+      if (Array.isArray(items)) return items as T[]
+    }
+    return []
+  }
+
   // 过滤条件变化后，已勾选项可能已不在列表中，加载完成时做一次清理。
   const pruneActionSelection = (items: AgentSuggestion[]) => {
     const ids = new Set(items.map((it) => it.id))
@@ -139,12 +151,12 @@ export default function AgentSuggestionsPage() {
       }
       const response = await fetch(`${API_BASE}?${params.toString()}`)
       const data = await response.json()
-      setSuggestions(data.items || data || [])
+      setSuggestions(asList<AgentSuggestion>(data))
 
       // 统计
       const allResponse = await fetch(`${API_BASE}?limit=200`)
       const allData = await allResponse.json()
-      const allItems = allData.items || allData || []
+      const allItems = asList<AgentSuggestion>(allData)
       setStats({
         pending: allItems.filter((s: AgentSuggestion) => s.status === 'pending_approval').length,
         approved: allItems.filter((s: AgentSuggestion) => s.status === 'approved').length,
@@ -160,7 +172,7 @@ export default function AgentSuggestionsPage() {
         if (actionRiskFilter !== 'all') pendingParams.set('risk_level', actionRiskFilter)
         const pendingResponse = await fetch(`${API_BASE}?${pendingParams.toString()}`)
         const pendingPayload = await pendingResponse.json()
-        const pendingItems = (pendingPayload.items || pendingPayload || []) as AgentSuggestion[]
+        const pendingItems = asList<AgentSuggestion>(pendingPayload)
         setActionItems(
           pendingItems.sort(
             (a, b) => (priorityRank[a.priority] ?? 99) - (priorityRank[b.priority] ?? 99),

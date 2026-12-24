@@ -94,10 +94,10 @@ export default function B2COverview() {
   }, [load])
 
   const metrics = summary?.key_metrics
-  const pendingFulfillment = orders.items.filter(
+  const pendingFulfillment = (orders.items ?? []).filter(
     (order) => order.status === 'processing' && order.fulfillment_status !== 'fulfilled',
   ).length
-  const refundOrders = orders.items.filter((order) => order.status === 'refunded').length
+  const refundOrders = (orders.items ?? []).filter((order) => order.status === 'refunded').length
 
   return (
     <div className="dashboard-page">
