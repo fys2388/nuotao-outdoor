@@ -96,6 +96,13 @@ def _create_baseline() -> None:
 
 
 def upgrade() -> None:
+    # offline 模式（``alembic upgrade --sql``，staging dry-run 用的就是它）下
+    # ``op.get_bind()`` 返回 ``MockConnection``，``sa.inspect()`` 会抛
+    # ``NoInspectionAvailable``。offline 只生成 SQL 不执行，无法探测实际 schema，
+    # 因此直接返回：真实 schema 由 online upgrade 负责创建/校验。
+    # ★ 不输出任何 DDL，避免在表已存在的环境里生成重复 CREATE TABLE。
+    if op.get_context().as_sql:
+        return
     inspector = sa.inspect(op.get_bind())
     if not inspector.has_table("product_mappings"):
         _create_baseline()

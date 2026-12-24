@@ -50,6 +50,12 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # ★ offline 模式（alembic --sql / staging dry-run）下 bind 是 MockConnection，
+    #   sa.inspect() 不可用。无法探测就不能安全地判断「表是否已存在」，
+    #   而重复 CREATE TABLE 在表已存在的库上会直接报错。
+    #   因此 offline 下直接返回：真实 schema 由 online upgrade 负责。
+    if op.get_context().as_sql:
+        return
     bind = op.get_bind()
     if sa.inspect(bind).has_table("operation_logs"):
         # Already created from the model (create_all). Nothing to add, and
@@ -89,6 +95,9 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    # ★ offline 下同理：无法 inspect，直接返回（不输出 DROP 以免误删）。
+    if op.get_context().as_sql:
+        return
     if not sa.inspect(bind).has_table("operation_logs"):
         return
 
