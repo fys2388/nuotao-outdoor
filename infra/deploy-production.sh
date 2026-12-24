@@ -139,24 +139,51 @@ echo "=== 3. Running database migrations ==="
 ENV_FILE=/opt/nuotao-ai-os/backend/.env
 ROOT_ENV=/opt/nuotao-ai-os/.env
 DB_VAL=""
-if [ -f "$ROOT_ENV" ]; then
-  DB_VAL=$(grep '^DATABASE_URL=' "$ROOT_ENV" | head -1 | cut -d'=' -f2- | tr -d ' ' | tr -d '"' | tr -d "'")
-fi
-if [ -z "$DB_VAL" ] && [ -f "$ENV_FILE" ]; then
-  DB_VAL=$(grep '^DATABASE_URL=' "$ENV_FILE" | head -1 | cut -d'=' -f2- | tr -d ' ' | tr -d '"' | tr -d "'")
-fi
-if [ -z "$DB_VAL" ]; then
-  LATEST_BAK=$(ls -td /opt/nuotao-ai-os/backups/pre_deploy_*/backend.env 2>/dev/null | head -1)
-  if [ -n "$LATEST_BAK" ]; then
-    DB_VAL=$(grep '^DATABASE_URL=' "$LATEST_BAK" | head -1 | cut -d'=' -f2- | tr -d ' ' | tr -d '"' | tr -d "'")
-    [ -n "$DB_VAL" ] && echo "[db] restored DATABASE_URL from backup $LATEST_BAK"
+# ★ 每一个来源都必须用 asyncpg 实测，不能「读到就用」。
+#   历史上 ROOT_ENV / backend/.env 里的密码可能早已被污染（正是后端启动失败的原因），
+#   不验证就会把错值原样写回并让后端重启后继续失败。
+_verify_db() {
+  /opt/nuotao-ai-os/backend/.venv/bin/python -c "import asyncio,asyncpg,sys,urllib.parse as u;p=u.urlparse(sys.argv[1].replace('postgresql+asyncpg://','postgresql://'));c=asyncio.run(asyncpg.connect(host=p.hostname or 'localhost',port=p.port or 5432,user=p.username,password=p.password,database=(p.path or '/nuotao').lstrip('/') or 'nuotao'));asyncio.run(c.close())" "$1" >/dev/null 2>&1
+}
+_read_db() {
+  grep '^DATABASE_URL=' "$1" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d ' ' | tr -d '"' | tr -d "'"
+}
+# ① 根目录 .env
+if [ -z "$DB_VAL" ] && [ -f "$ROOT_ENV" ]; then
+  C=$(_read_db "$ROOT_ENV")
+  if [ -n "$C" ] && _verify_db "$C"; then
+    DB_VAL="$C"; echo "[db] DATABASE_URL from $ROOT_ENV (verified)"
+  elif [ -n "$C" ]; then
+    echo "[db]   $ROOT_ENV rejected by asyncpg"
   fi
 fi
+# ② backend/.env
+if [ -z "$DB_VAL" ] && [ -f "$ENV_FILE" ]; then
+  C=$(_read_db "$ENV_FILE")
+  if [ -n "$C" ] && _verify_db "$C"; then
+    DB_VAL="$C"; echo "[db] DATABASE_URL from $ENV_FILE (verified)"
+  elif [ -n "$C" ]; then
+    echo "[db]   $ENV_FILE rejected by asyncpg"
+  fi
+fi
+# ③ 所有备份（新→旧）
+if [ -z "$DB_VAL" ]; then
+  for BAK in $(ls -td /opt/nuotao-ai-os/backups/pre_deploy_*/backend.env 2>/dev/null); do
+    C=$(_read_db "$BAK")
+    if [ -n "$C" ] && _verify_db "$C"; then
+      DB_VAL="$C"; echo "[db] DATABASE_URL from backup $BAK (verified)"; break
+    fi
+    [ -n "$C" ] && echo "[db]   backup $BAK rejected"
+  done
+fi
+# ④ 后端运行进程环境
 if [ -z "$DB_VAL" ]; then
   BPID=$(pgrep -f 'app.main|uvicorn' | head -1)
   if [ -n "$BPID" ]; then
-    DB_VAL=$(tr '\0' '\n' < /proc/$BPID/environ 2>/dev/null | grep '^DATABASE_URL=' | head -1 | cut -d'=' -f2-)
-    [ -n "$DB_VAL" ] && echo "[db] DATABASE_URL from backend process pid $BPID"
+    C=$(tr '\0' '\n' < /proc/$BPID/environ 2>/dev/null | grep '^DATABASE_URL=' | head -1 | cut -d'=' -f2-)
+    if [ -n "$C" ] && _verify_db "$C"; then
+      DB_VAL="$C"; echo "[db] DATABASE_URL from pid $BPID (verified)"
+    fi
   fi
 fi
 if [ -n "$DB_VAL" ]; then
