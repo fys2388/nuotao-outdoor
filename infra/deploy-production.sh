@@ -17,10 +17,17 @@ else
 fi
 
 echo "=== 1. Pulling latest code ==="
-git fetch --prune origin $(git rev-parse --abbrev-ref HEAD)
-git reset --hard origin/$(git rev-parse --abbrev-ref HEAD)
-git clean -fd backend/alembic/versions/ 2>/dev/null || true
-echo "[git] cleaned untracked migration files"
+# ★ 这台主机把 /opt/nuotao-ai-os 当纯文件树管理（没有 .git）。
+#   代码已由 deploy.yml 的 deploy-production 步骤从 staging 同步过来，
+#   这里再做 git fetch 会以 "not a git repository"（exit 128）中止整个部署。
+if [ -d .git ]; then
+  git fetch --prune origin $(git rev-parse --abbrev-ref HEAD)
+  git reset --hard origin/$(git rev-parse --abbrev-ref HEAD)
+  git clean -fd backend/alembic/versions/ 2>/dev/null || true
+  echo "[git] cleaned untracked migration files"
+else
+  echo "[git] not a git checkout - code already synced from staging by the workflow"
+fi
 
 echo "=== 2. Installing backend dependencies ==="
 cd /opt/nuotao-ai-os/backend
