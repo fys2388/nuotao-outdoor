@@ -735,6 +735,8 @@ jobs:
                 --exclude '.git/' \
                 --exclude 'backend/.venv/' \
                 --exclude 'frontend/node_modules/' \
+                --exclude 'backend/.env' \
+                --exclude '.env' \
                 "$STAGE"/ /opt/nuotao-ai-os/
               echo "[deploy] synced from staging"
             fi
