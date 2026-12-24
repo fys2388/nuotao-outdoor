@@ -124,7 +124,7 @@ export default function AppShell() {
       key: group.key,
       icon: group.icon,
       label: group.label,
-      children: group.children.map((item) => itemToMenu(item, badges)),
+      children: (group.children ?? []).map((item) => itemToMenu(item, badges)),
     }))
     const governance = standaloneGovernanceItems.map((item) => itemToMenu(item, badges))
 

@@ -468,9 +468,9 @@ export default function CreativeWorkbench() {
                         { title: 'Product Master', status: 'finish' },
                         { title: 'Creative Brief', status: briefs.length > 0 ? 'finish' : 'process' },
                         { title: 'Generate', status: runs.length > 0 ? 'finish' : 'wait' },
-                        { title: 'AI QC', status: assets.some(a => a.quality_result) ? 'finish' : 'wait' },
-                        { title: 'Human Review', status: assets.some(a => a.status === 'APPROVED') ? 'finish' : 'wait' },
-                        { title: 'Creative Approved', status: assets.some(a => a.wc_pushed_at) ? 'finish' : 'wait' },
+                        { title: 'AI QC', status: (assets ?? []).some(a => a.quality_result) ? 'finish' : 'wait' },
+                        { title: 'Human Review', status: (assets ?? []).some(a => a.status === 'APPROVED') ? 'finish' : 'wait' },
+                        { title: 'Creative Approved', status: (assets ?? []).some(a => a.wc_pushed_at) ? 'finish' : 'wait' },
                       ]}
                     />
                   </Card>
@@ -495,7 +495,7 @@ export default function CreativeWorkbench() {
                   <Card size="small">
                     <Statistic
                       title="Approved"
-                      value={assets.filter(a => a.status === 'APPROVED').length}
+                      value={(assets ?? []).filter(a => a.status === 'APPROVED').length}
                       valueStyle={{ color: '#52c41a' }}
                       prefix={<CheckCircleOutlined />}
                     />
@@ -571,7 +571,7 @@ export default function CreativeWorkbench() {
                   <Empty description="暂无 Assets。点击 Generate 开始生成。" />
                 ) : (
                   <Row gutter={[16, 16]}>
-                    {assets.map((asset) => {
+                    {(assets ?? []).map((asset) => {
                       const qc = getQcResult(asset)
                       const img = getAssetImage(asset)
                       const statusMeta = ASSET_STATUS_META[asset.status] || { color: 'default', label: asset.status, icon: null }
