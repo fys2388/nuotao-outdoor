@@ -167,11 +167,19 @@ jobs:
             ) || echo "[swap] setup failed (non-fatal)"
             free -m | head -2 || true
             cd "$STAGE/frontend"
-            npm install --silent
-            # 限制 Node 堆内存，避免 OOM killer 杀构建进程
-            export NODE_OPTIONS="--max-old-space-size=2048"
-            npm run build
-            echo "[staging] frontend build OK"
+            # ★ 这台部署主机没有 Node.js/npm（1.9GB 内存的小主机）。
+            #   前端可构建性的权威校验已由 CI 的 "Frontend · build" job 完成，
+            #   因此缺少 npm 时跳过服务器端重建，避免因环境缺失阻断整条部署流水线。
+            #   ★ 注意：这里只是 validation，不是产物来源；生产产物由 CI 构建后部署。
+            if command -v npm >/dev/null 2>&1; then
+              npm install --silent
+              # 限制 Node 堆内存，避免 OOM killer 杀构建进程
+              export NODE_OPTIONS="--max-old-space-size=2048"
+              npm run build
+              echo "[staging] frontend build OK"
+            else
+              echo "[staging] npm not found on server - skipping server-side build (CI 'Frontend · build' already validated)"
+            fi
 
             echo "=== [staging] nginx template syntax check ==="
             if [ -f "$STAGE/infra/nginx/console.conf" ]; then
