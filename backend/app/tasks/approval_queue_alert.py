@@ -96,8 +96,14 @@ async def _set_last_signature(signature: str) -> None:
 
 async def _build_queue_stats(session: AsyncSession, workspace_id: UUID) -> dict[str, Any]:
     """统计待审队列，返回分组数量、最老等待时长和超 SLA 清单。"""
+    # ★ agent_suggestions.workspace_id 是 VARCHAR，而 DEFAULT_WORKSPACE_ID 是 uuid.UUID。
+    #   直接比较会让 PostgreSQL 报
+    #   "operator does not exist: character varying = uuid"，
+    #   该任务每 30 分钟必失败（上一个 select_from 错误修复后才暴露出来）。
+    ws_key = str(workspace_id)
+
     base = select(AgentSuggestion).where(
-        AgentSuggestion.workspace_id == workspace_id,
+        AgentSuggestion.workspace_id == ws_key,
         AgentSuggestion.status == "pending_approval",
     )
 
