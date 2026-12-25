@@ -269,6 +269,33 @@ echo "[db] ensure all model tables exist (create_all idempotent)..."
 DATABASE_URL="$DATABASE_URL" "${_VDB_PY:-/opt/nuotao-ai-os/backend/.venv/bin/python}" /opt/nuotao-ai-os/infra/ensure_tables.py 2>&1 || echo "[db] table check skipped (script failed, non-blocking)"
 echo "[db] table check done"
 
+# \u2605\u2605\u2605 \u7ec8\u6781\u8bca\u65ad\uff1a\u540e\u7aef config.py \u7684 env_file=(".env", "../.env")\uff0c
+#   \u610f\u5473\u7740 pydantic \u4f1a\u540c\u65f6\u8bfb cwd/.env \u548c cwd/../.env\uff0c\u4e14\u540e\u8005\u4f18\u5148\u7ea7\u66f4\u9ad8\u3002
+#   \u82e5 systemd \u7684 WorkingDirectory \u4e0d\u662f backend/\uff0c"../.env" \u5c31\u4f1a\u843d\u5230\u5176\u4ed6\u4f4d\u7f6e\uff08\u5982 /opt/.env\uff09\uff0c
+#   \u7528\u9519\u8bef\u5bc6\u7801\u8986\u76d6\u6211\u4eec\u521a\u5199\u5165\u7684\u6b63\u786e\u503c\u3002
+echo "[db] === pydantic settings resolution ==="
+echo "[db] systemd WorkingDirectory: $(systemctl cat nuotao-backend 2>/dev/null | grep -oP 'WorkingDirectory=\K.*' | head -1 || echo '(not set -> /)')"
+echo "[db] systemd EnvironmentFile: $(systemctl cat nuotao-backend 2>/dev/null | grep -oP 'EnvironmentFile=\K.*' | head -1 || echo '(none)')"
+for _f in /opt/.env /opt/nuotao-ai-os/.env /opt/nuotao-ai-os/backend/.env; do
+  if [ -f "$_f" ]; then
+    echo "[db] $_f DATABASE_URL: $(grep '^DATABASE_URL=' "$_f" 2>/dev/null | sed -E 's#(://[^:]+:)[^@]*@#\1***@#' | tr '\n' ' ')"
+  else
+    echo "[db] $_f : (absent)"
+  fi
+done
+cd /opt/nuotao-ai-os/backend
+_PYD=$(/opt/nuotao-ai-os/backend/.venv/bin/python -c '
+import re
+try:
+    from app.core.config import get_settings
+    u = get_settings().database_url
+    print(re.sub(r"(://[^:]+:)[^@]*@", r"\1***@", u), "len=%d" % len(u))
+except Exception as e:
+    print("ERROR:", type(e).__name__, str(e)[:160])
+' 2>&1 | tail -2)
+echo "[db] pydantic resolved: $_PYD"
+cd /opt/nuotao-ai-os
+
 echo "=== 3.6 Seeding agent config (idempotent) ==="
 # 瑙勮寖 ID 娉ㄥ唽 5 涓?Agent + 宸ュ叿鐧藉悕鍗曪紙handler_name 瀵归綈鐪熷疄娉ㄥ唽鍚嶏級
 # + 鎴愭湰鎶ゆ爮 + 瀹℃壒 SLA銆倁psert 璇箟锛屼笉鎵ц DELETE銆?            # 鍙栦唬 scripts/configure_agent_roles.sql锛坔yphen ID 涓?runtime 鍐茬獊锛屽凡鍒犻櫎锛夈€?            # 璇﹁ docs/agent_team_workflow_refactor.md
