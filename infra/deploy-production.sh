@@ -178,7 +178,12 @@ _verify_db() {
   return 1
 }
 _read_db() {
-  grep '^DATABASE_URL=' "$1" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d ' ' | tr -d '"' | tr -d "'"
+  # ★ 不能用 tr -d ' ' 删掉密码中间的空格，也不能无条件删引号；
+  #   只去掉首尾空白，并仅在整体被一对引号包住时去掉那对引号。
+  grep '^DATABASE_URL=' "$1" 2>/dev/null | head -1 | cut -d'=' -f2- \
+    | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
+    | sed -E 's/^"(.*)"$/\1/' \
+    | sed -E "s/^'(.*)'\$/\1/"
 }
 # ① 根目录 .env
 if [ -z "$DB_VAL" ] && [ -f "$ROOT_ENV" ]; then
@@ -230,7 +235,18 @@ if [ -n "$DB_VAL" ]; then
   if [ -f "$ENV_FILE" ]; then
     sed -i '/^DATABASE_URL=/d' "$ENV_FILE"
   fi
-  echo "DATABASE_URL=$DB_VAL" >> "$ENV_FILE" 2>/dev/null || true
+  # ★ 不能 2>/dev/null || true：写失败被吞掉时，后端会用旧密码启动失败，
+  #   而日志里只剩下一行看不出所以然的 "password authentication failed"。
+  if ! printf 'DATABASE_URL=%s\n' "$DB_VAL" >> "$ENV_FILE"; then
+    echo "[db] ERROR: failed to append DATABASE_URL to $ENV_FILE (permissions?)"
+  fi
+  # 写完立即回读并实测，确认落盘的值真的能连上
+  BK_VAL=$(_read_db "$ENV_FILE")
+  if [ -n "$BK_VAL" ] && _verify_db "$BK_VAL"; then
+    echo "[db] backend/.env value VERIFIED (len=${#BK_VAL})"
+  else
+    echo "[db] backend/.env value REJECTED (len=${#BK_VAL}): ${_VDB_ERR:-empty}"
+  fi
   echo "[db] DATABASE_URL ready (host=$(echo "$DB_VAL" | sed -E 's#.*@([^/]+)/.*#\1#'))"
 else
   echo "[db] WARN: no DATABASE_URL found anywhere; THIS DEPLOY HAS NO MIGRATIONS so skipping alembic"
@@ -250,7 +266,7 @@ elif ! alembic upgrade 0086; then
   echo "WARN: 鏁版嵁搴撹縼绉诲け璐ワ紙褰撳墠 deploy 鏃犳柊杩佺Щ锛屼笉闃诲锛?, 璇锋墜鍔ㄦ煡: alembic current"
 fi
 echo "[db] ensure all model tables exist (create_all idempotent)..."
-python3 /opt/nuotao-ai-os/infra/ensure_tables.py 2>&1 || echo "[db] table check skipped (script failed, non-blocking)"
+DATABASE_URL="$DATABASE_URL" "${_VDB_PY:-/opt/nuotao-ai-os/backend/.venv/bin/python}" /opt/nuotao-ai-os/infra/ensure_tables.py 2>&1 || echo "[db] table check skipped (script failed, non-blocking)"
 echo "[db] table check done"
 
 echo "=== 3.6 Seeding agent config (idempotent) ==="
