@@ -416,14 +416,28 @@ if command -v npm >/dev/null 2>&1; then
   export NODE_OPTIONS="--max-old-space-size=2048"
   npm run build
   echo "[frontend] built on server with npm"
-elif [ -f /opt/nuotao-ai-os/.ci-dist/dist/index.html ]; then
-  rm -rf dist
-  cp -r /opt/nuotao-ai-os/.ci-dist/dist dist
-  echo "[frontend] npm absent - using CI-built dist ($(find dist -type f | wc -l) files)"
 else
-  echo "[frontend] ERROR: no npm on host and no CI-built dist at /opt/nuotao-ai-os/.ci-dist/dist"
-  echo "[frontend] refusing to publish a stale dist to /var/www/nuotao"
-  exit 1
+  # ★ 不猜路径：drone-scp 是否保留相对路径取决于 strip_components，
+  #   因此直接把所有候选位置都试一遍，并把实际目录树打出来。
+  CI_DIST=""
+  for _cand in /opt/nuotao-ai-os/.ci-dist/dist \
+               /opt/nuotao-ai-os/.ci-dist/frontend/dist \
+               /opt/nuotao-ai-os/.ci-dist/*/dist; do
+    if [ -f "$_cand/index.html" ]; then
+      CI_DIST="$_cand"
+      break
+    fi
+  done
+  if [ -z "$CI_DIST" ]; then
+    echo "[frontend] ERROR: no npm on host and no CI-built dist found"
+    echo "[frontend] .ci-dist tree:"
+    find /opt/nuotao-ai-os/.ci-dist -maxdepth 3 2>/dev/null | head -20 || echo "  (absent)"
+    echo "[frontend] refusing to publish a stale dist to /var/www/nuotao"
+    exit 1
+  fi
+  rm -rf dist
+  cp -r "$CI_DIST" dist
+  echo "[frontend] npm absent - using CI-built dist from $CI_DIST ($(find dist -type f | wc -l) files)"
 fi
 test -f dist/index.html || { echo "[frontend] ERROR: dist/index.html missing"; exit 1; }
 
