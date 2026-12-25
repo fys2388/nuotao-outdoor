@@ -103,6 +103,19 @@ jobs:
 
             echo "=== [diag] wc env in .env (host only) ==="
             grep -E '^WOOCOMMERCE_(URL|BASE_URL)=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | sed -E 's#(https?://[^/]*).*#\1/...#' | head -4 || echo "  (none)"
+            echo "=== [diag] LLM key state in .env (masked, no values) ==="
+            for k in SENSENOVA_API_KEY OPENAI_API_KEY OPENAI_BASE_URL DEEPSEEK_API_KEY VOLCENGINE_API_KEY DASHSCOPE_API_KEY LLM_PROVIDER; do
+              v=$(grep -E "^${k}=" /opt/nuotao-ai-os/backend/.env 2>/dev/null | head -1 | cut -d'=' -f2-)
+              if [ -z "$v" ]; then
+                echo "  ${k}: (absent)"
+              elif printf '%s' "$v" | grep -q '^\$'; then
+                echo "  ${k}: LITERAL \$... (broken)"
+              else
+                echo "  ${k}: present (len=${#v})"
+              fi
+            done
+            echo "=== [diag] effective llm settings via pydantic ==="
+            cd /opt/nuotao-ai-os/backend 2>/dev/null && timeout 60 .venv/bin/python -c "from app.core.config import get_settings as g; s=g(); print('provider=', s.llm_provider, 'fallback=', s.llm_fallback_provider, 'model=', s.sensenova_default_model if s.llm_provider=='sensenova' else s.openai_default_model); print('sensenova_key_len=', len(s.sensenova_api_key or ''), 'openai_key_len=', len(s.openai_api_key or ''), 'deepseek_key_len=', len(s.deepseek_api_key or ''))" 2>&1 | tail -4 || echo "  (probe failed)"
             echo "=== [diag] redis scheduler keys ==="
             (redis-cli --scan --pattern 'nuotao:scheduler:*' 2>/dev/null | head -20) || echo "(redis-cli unavailable)"
             echo "=== [diag] done ==="
