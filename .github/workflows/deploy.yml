@@ -690,7 +690,7 @@ jobs:
 
   deploy-production:
     name: Deploy to Production
-    needs: [ci-gate, stage-validate]
+    needs: [ci-gate, stage-validate, hotfix-env]
     environment: production
     runs-on: ubuntu-latest
     steps:
