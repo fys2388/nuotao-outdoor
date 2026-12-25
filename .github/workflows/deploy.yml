@@ -253,7 +253,7 @@ jobs:
               #   不验证就会把错值原样写回 .env，hotfix 看着成功、部署继续以
               #   "password authentication failed for user \"nuotao\"" 失败。
               if [ -n "$DB_VAL" ]; then
-                if /opt/nuotao-ai-os/backend/.venv/bin/python -c "import asyncio,asyncpg,sys,urllib.parse as u;p=u.urlparse(sys.argv[1].replace('postgresql+asyncpg://','postgresql://'));c=asyncio.run(asyncpg.connect(host=p.hostname or 'localhost',port=p.port or 5432,user=p.username,password=p.password,database=(p.path or '/nuotao').lstrip('/') or 'nuotao'));asyncio.run(c.close())" "$DB_VAL" >/dev/null 2>&1; then
+                if /opt/nuotao-ai-os/backend/.venv/bin/python -c "import asyncio,asyncpg,sys,urllib.parse as u;p=u.urlparse(sys.argv[1].replace('postgresql+asyncpg://','postgresql://'));L=asyncio.new_event_loop();c=L.run_until_complete(asyncpg.connect(host=p.hostname or 'localhost',port=p.port or 5432,user=p.username,password=p.password,database=(p.path or '/nuotao').lstrip('/') or 'nuotao'));L.run_until_complete(c.close());L.close()" "$DB_VAL" >/dev/null 2>&1; then
                   echo "[hotfix] DATABASE_URL from $EF verified OK"
                 else
                   echo "[hotfix] WARN: DATABASE_URL from $EF rejected by asyncpg - discarding, trying fallbacks"
