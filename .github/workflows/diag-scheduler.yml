@@ -116,6 +116,30 @@ jobs:
             done
             echo "=== [diag] effective llm settings via pydantic ==="
             cd /opt/nuotao-ai-os/backend 2>/dev/null && timeout 60 .venv/bin/python -c "from app.core.config import get_settings as g; s=g(); print('provider=', s.llm_provider, 'fallback=', s.llm_fallback_provider, 'model=', s.sensenova_default_model if s.llm_provider=='sensenova' else s.openai_default_model); print('sensenova_key_len=', len(s.sensenova_api_key or ''), 'openai_key_len=', len(s.openai_api_key or ''), 'deepseek_key_len=', len(s.deepseek_api_key or ''))" 2>&1 | tail -4 || echo "  (probe failed)"
+            echo "=== [diag] venv integrity ==="
+            cd /opt/nuotao-ai-os/backend 2>/dev/null || true
+            echo "--- python binaries ---"
+            ls -l .venv/bin/python .venv/bin/python3 .venv/bin/python3.12 2>&1 | head -6
+            echo "--- versions ---"
+            for b in .venv/bin/python .venv/bin/python3.12; do
+              [ -x "$b" ] && echo "  $b -> $("$b" -V 2>&1)"
+            done
+            echo "--- key deps via each binary ---"
+            for b in .venv/bin/python .venv/bin/python3.12; do
+              [ -x "$b" ] || continue
+              for m in dotenv asyncpg pydantic fastapi sqlalchemy uvicorn; do
+                if "$b" -c "import $m" >/dev/null 2>&1; then
+                  echo "  [$b] $m OK"
+                else
+                  echo "  [$b] $m MISSING"
+                fi
+              done
+            done
+            echo "--- systemd ExecStart python ---"
+            systemctl cat nuotao-backend 2>/dev/null | grep -oP 'ExecStart=\K\S+' | head -1 || echo "  (none)"
+            echo "--- installed pkg count ---"
+            .venv/bin/python3.12 -m pip list 2>/dev/null | wc -l || echo "  (pip failed)"
+
             echo "=== [diag] LLM connectivity test (1 tiny call) ==="
             cd /opt/nuotao-ai-os/backend 2>/dev/null && timeout 120 .venv/bin/python -c "import asyncio; from app.services.llm_gateway import complete, LLMRequest, circuit_status; req = LLMRequest(messages=[{'role':'user','content':'Reply with exactly: PONG'}], max_tokens=16, temperature=0); r = asyncio.new_event_loop().run_until_complete(complete(req)); g = lambda n: getattr(r, n, None); print('LLM_OK provider=', g('provider'), 'model=', g('model'), 'usage=', g('usage')); c = g('content') or g('text') or ''; print('reply=', repr(str(c)[:60])); print('circuit=', circuit_status())" 2>&1 | tail -6 || echo "  (LLM probe failed)"
             echo "=== [diag] ai_agent_runs after deploy ==="
