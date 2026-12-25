@@ -22,72 +22,33 @@ jobs:
           port: 22
           script_stop: false
           script: |
-            echo "=== [diag] now ==="
+            echo "=== [diag] now (UTC) ==="
             date -u
-            echo
-
             echo "=== [diag] service states ==="
             for s in nuotao-backend nuotao-agent-scheduler nuotao-agent-worker; do
               echo "--- $s ---"
               systemctl is-active "$s" 2>&1 || true
               systemctl show "$s" -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp 2>&1 || true
             done
-            echo
-
-            echo "=== [diag] scheduler journal (last 80) ==="
-            journalctl -u nuotao-agent-scheduler -n 80 --no-pager -o cat 2>&1 || echo "(journalctl failed)"
-            echo
-
+            echo "=== [diag] scheduler journal (last 90) ==="
+            journalctl -u nuotao-agent-scheduler -n 90 --no-pager -o cat 2>&1 || echo "(journalctl failed)"
             echo "=== [diag] worker journal (last 40) ==="
             journalctl -u nuotao-agent-worker -n 40 --no-pager -o cat 2>&1 || echo "(journalctl failed)"
-            echo
-
-            echo "=== [diag] scheduler registered tasks (dry probe) ==="
+            echo "=== [diag] registered tasks probe ==="
             cd /opt/nuotao-ai-os/backend || exit 0
-            timeout 60 .venv/bin/python -c "
-from app.services.agent_scheduler import SCHEDULED_TASKS, COLLABORATION_RULES
-print('registered_tasks =', len(SCHEDULED_TASKS))
-for n, t in SCHEDULED_TASKS.items():
-    print('  -', n, 'hour=', t.get('hour'), 'minute=', t.get('minute'), 'interval=', t.get('interval_minutes'))
-print('collaboration_rules =', len(COLLABORATION_RULES))
-" 2>&1 | tail -20 || echo "(probe failed)"
-            echo
-
-            echo "=== [diag] db: agent run counts ==="
-            DBURL=$(grep '^DATABASE_URL=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | head -1 | cut -d'=' -f2-)
-            if [ -n "$DBURL" ]; then
-              timeout 60 .venv/bin/python -c "
-import asyncio, asyncpg, os, sys, urllib.parse as u
-url = os.environ['DBURL']
-p = u.urlparse(url.replace('postgresql+asyncpg://','postgresql://'))
-L = asyncio.new_event_loop()
-async def q():
-    c = await asyncpg.connect(host=p.hostname or 'localhost', port=p.port or 5432,
-                              user=p.username, password=p.password,
-                              database=(p.path or '/nuotao').lstrip('/') or 'nuotao')
-    for tbl in ('ai_agent_runs','agent_suggestions','agent_approvals'):
-        try:
-            n = await c.fetchval('SELECT count(*) FROM ' + tbl)
-            print('  %-20s %s' % (tbl, n))
-        except Exception as e:
-            print('  %-20s ERR %s' % (tbl, type(e).__name__))
-    try:
-        rows = await c.fetch('SELECT name, last_run_at FROM ai_agent_runs ORDER BY id DESC LIMIT 5')
-        for r in rows:
-            print('  recent:', dict(r))
-    except Exception:
-        pass
-    await c.close()
-    L.close()
-L.run_until_complete(q())
-" 2>&1 | tail -15
+            timeout 90 .venv/bin/python -c "from app.services.agent_scheduler import SCHEDULED_TASKS as S, COLLABORATION_RULES as C; print('registered_tasks =', len(S)); [print('  -', n, 'hour=', t.get('hour'), 'minute=', t.get('minute'), 'interval=', t.get('interval_minutes')) for n, t in S.items()]; print('collaboration_rules =', len(C))" 2>&1 | tail -20 || echo "(probe failed)"
+            echo "=== [diag] db row counts (psql) ==="
+            PGBIN=$(command -v psql || echo /usr/bin/psql)
+            if [ -x "$PGBIN" ]; then
+              DBURL=$(grep '^DATABASE_URL=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | head -1 | cut -d'=' -f2-)
+              DBUSER=$(printf '%s' "$DBURL" | sed -E 's#^[a-z+]*://([^:]+):.*#\1#')
+              DBPASS=$(printf '%s' "$DBURL" | sed -E 's#^[a-z+]*://[^:]+:([^@]+)@.*#\1#')
+              PGPASSWORD="$DBPASS" "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -c "SELECT 'ai_agent_runs='||count(*) FROM ai_agent_runs" 2>&1 | head -3
+              PGPASSWORD="$DBPASS" "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -c "SELECT 'agent_suggestions='||count(*) FROM agent_suggestions" 2>&1 | head -3
+              PGPASSWORD="$DBPASS" "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -c "SELECT 'agent_approvals='||count(*) FROM agent_approvals" 2>&1 | head -3
             else
-              echo "  (no DATABASE_URL)"
+              echo "(psql not found)"
             fi
-            echo
-
             echo "=== [diag] redis scheduler keys ==="
             (redis-cli --scan --pattern 'nuotao:scheduler:*' 2>/dev/null | head -20) || echo "(redis-cli unavailable)"
-            echo
-
             echo "=== [diag] done ==="
