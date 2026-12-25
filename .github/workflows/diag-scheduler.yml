@@ -1,0 +1,93 @@
+name: Diag Scheduler & Worker
+
+on:
+  workflow_dispatch:
+
+env:
+  SERVER_HOST: ${{ secrets.SERVER_HOST }}
+  SERVER_USER: ${{ secrets.SERVER_USER }}
+  SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+jobs:
+  diag:
+    name: Collect scheduler/worker diagnostics
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.SERVER_HOST }}
+          username: ${{ env.SERVER_USER }}
+          key: ${{ env.SSH_PRIVATE_KEY }}
+          port: 22
+          script_stop: false
+          script: |
+            echo "=== [diag] now ==="
+            date -u
+            echo
+
+            echo "=== [diag] service states ==="
+            for s in nuotao-backend nuotao-agent-scheduler nuotao-agent-worker; do
+              echo "--- $s ---"
+              systemctl is-active "$s" 2>&1 || true
+              systemctl show "$s" -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp 2>&1 || true
+            done
+            echo
+
+            echo "=== [diag] scheduler journal (last 80) ==="
+            journalctl -u nuotao-agent-scheduler -n 80 --no-pager -o cat 2>&1 || echo "(journalctl failed)"
+            echo
+
+            echo "=== [diag] worker journal (last 40) ==="
+            journalctl -u nuotao-agent-worker -n 40 --no-pager -o cat 2>&1 || echo "(journalctl failed)"
+            echo
+
+            echo "=== [diag] scheduler registered tasks (dry probe) ==="
+            cd /opt/nuotao-ai-os/backend || exit 0
+            timeout 60 .venv/bin/python -c "
+from app.services.agent_scheduler import SCHEDULED_TASKS, COLLABORATION_RULES
+print('registered_tasks =', len(SCHEDULED_TASKS))
+for n, t in SCHEDULED_TASKS.items():
+    print('  -', n, 'hour=', t.get('hour'), 'minute=', t.get('minute'), 'interval=', t.get('interval_minutes'))
+print('collaboration_rules =', len(COLLABORATION_RULES))
+" 2>&1 | tail -20 || echo "(probe failed)"
+            echo
+
+            echo "=== [diag] db: agent run counts ==="
+            DBURL=$(grep '^DATABASE_URL=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | head -1 | cut -d'=' -f2-)
+            if [ -n "$DBURL" ]; then
+              timeout 60 .venv/bin/python -c "
+import asyncio, asyncpg, os, sys, urllib.parse as u
+url = os.environ['DBURL']
+p = u.urlparse(url.replace('postgresql+asyncpg://','postgresql://'))
+L = asyncio.new_event_loop()
+async def q():
+    c = await asyncpg.connect(host=p.hostname or 'localhost', port=p.port or 5432,
+                              user=p.username, password=p.password,
+                              database=(p.path or '/nuotao').lstrip('/') or 'nuotao')
+    for tbl in ('ai_agent_runs','agent_suggestions','agent_approvals'):
+        try:
+            n = await c.fetchval('SELECT count(*) FROM ' + tbl)
+            print('  %-20s %s' % (tbl, n))
+        except Exception as e:
+            print('  %-20s ERR %s' % (tbl, type(e).__name__))
+    try:
+        rows = await c.fetch('SELECT name, last_run_at FROM ai_agent_runs ORDER BY id DESC LIMIT 5')
+        for r in rows:
+            print('  recent:', dict(r))
+    except Exception:
+        pass
+    await c.close()
+    L.close()
+L.run_until_complete(q())
+" 2>&1 | tail -15
+            else
+              echo "  (no DATABASE_URL)"
+            fi
+            echo
+
+            echo "=== [diag] redis scheduler keys ==="
+            (redis-cli --scan --pattern 'nuotao:scheduler:*' 2>/dev/null | head -20) || echo "(redis-cli unavailable)"
+            echo
+
+            echo "=== [diag] done ==="
