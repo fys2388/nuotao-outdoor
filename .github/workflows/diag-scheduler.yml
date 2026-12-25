@@ -116,6 +116,16 @@ jobs:
             done
             echo "=== [diag] effective llm settings via pydantic ==="
             cd /opt/nuotao-ai-os/backend 2>/dev/null && timeout 60 .venv/bin/python -c "from app.core.config import get_settings as g; s=g(); print('provider=', s.llm_provider, 'fallback=', s.llm_fallback_provider, 'model=', s.sensenova_default_model if s.llm_provider=='sensenova' else s.openai_default_model); print('sensenova_key_len=', len(s.sensenova_api_key or ''), 'openai_key_len=', len(s.openai_api_key or ''), 'deepseek_key_len=', len(s.deepseek_api_key or ''))" 2>&1 | tail -4 || echo "  (probe failed)"
+            echo "=== [diag] LLM connectivity test (1 tiny call) ==="
+            cd /opt/nuotao-ai-os/backend 2>/dev/null && timeout 120 .venv/bin/python -c "import asyncio; from app.services.llm_gateway import complete, LLMRequest, circuit_status; req = LLMRequest(messages=[{'role':'user','content':'Reply with exactly: PONG'}], max_tokens=16, temperature=0); r = asyncio.new_event_loop().run_until_complete(complete(req)); g = lambda n: getattr(r, n, None); print('LLM_OK provider=', g('provider'), 'model=', g('model'), 'usage=', g('usage')); c = g('content') or g('text') or ''; print('reply=', repr(str(c)[:60])); print('circuit=', circuit_status())" 2>&1 | tail -6 || echo "  (LLM probe failed)"
+            echo "=== [diag] ai_agent_runs after deploy ==="
+            PGBIN3=$(command -v psql || echo /usr/bin/psql)
+            if [ -x "$PGBIN3" ]; then
+              DBURL3=$(grep '^DATABASE_URL=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | head -1 | cut -d'=' -f2-)
+              DBUSER3=$(printf '%s' "$DBURL3" | sed -E 's#^[a-z+]*://([^:]+):.*#\1#')
+              DBPASS3=$(printf '%s' "$DBURL3" | sed -E 's#^[a-z+]*://[^:]+:([^@]+)@.*#\1#')
+              PGPASSWORD="$DBPASS3" "$PGBIN3" -h localhost -U "$DBUSER3" -d nuotao -t -A -F'|' -c "SELECT count(*) FROM ai_agent_runs" 2>&1 | head -3
+            fi
             echo "=== [diag] redis scheduler keys ==="
             (redis-cli --scan --pattern 'nuotao:scheduler:*' 2>/dev/null | head -20) || echo "(redis-cli unavailable)"
             echo "=== [diag] done ==="
