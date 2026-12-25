@@ -1,0 +1,54 @@
+name: Diag Scheduler & Worker
+
+on:
+  workflow_dispatch:
+
+env:
+  SERVER_HOST: ${{ secrets.SERVER_HOST }}
+  SERVER_USER: ${{ secrets.SERVER_USER }}
+  SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+jobs:
+  diag:
+    name: Collect scheduler/worker diagnostics
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.SERVER_HOST }}
+          username: ${{ env.SERVER_USER }}
+          key: ${{ env.SSH_PRIVATE_KEY }}
+          port: 22
+          script_stop: false
+          script: |
+            echo "=== [diag] now (UTC) ==="
+            date -u
+            echo "=== [diag] service states ==="
+            for s in nuotao-backend nuotao-agent-scheduler nuotao-agent-worker; do
+              echo "--- $s ---"
+              systemctl is-active "$s" 2>&1 || true
+              systemctl show "$s" -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp 2>&1 || true
+            done
+            echo "=== [diag] scheduler journal (last 90) ==="
+            journalctl -u nuotao-agent-scheduler -n 90 --no-pager -o cat 2>&1 || echo "(journalctl failed)"
+            echo "=== [diag] worker journal (last 40) ==="
+            journalctl -u nuotao-agent-worker -n 40 --no-pager -o cat 2>&1 || echo "(journalctl failed)"
+            echo "=== [diag] registered tasks probe ==="
+            cd /opt/nuotao-ai-os/backend || exit 0
+            timeout 90 .venv/bin/python -c "from app.services.agent_scheduler import SCHEDULED_TASKS as S, COLLABORATION_RULES as C; print('registered_tasks =', len(S)); [print('  -', n, 'hour=', t.get('hour'), 'minute=', t.get('minute'), 'interval=', t.get('interval_minutes')) for n, t in S.items()]; print('collaboration_rules =', len(C))" 2>&1 | tail -20 || echo "(probe failed)"
+            echo "=== [diag] db row counts (psql) ==="
+            PGBIN=$(command -v psql || echo /usr/bin/psql)
+            if [ -x "$PGBIN" ]; then
+              DBURL=$(grep '^DATABASE_URL=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | head -1 | cut -d'=' -f2-)
+              DBUSER=$(printf '%s' "$DBURL" | sed -E 's#^[a-z+]*://([^:]+):.*#\1#')
+              DBPASS=$(printf '%s' "$DBURL" | sed -E 's#^[a-z+]*://[^:]+:([^@]+)@.*#\1#')
+              PGPASSWORD="$DBPASS" "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -c "SELECT 'ai_agent_runs='||count(*) FROM ai_agent_runs" 2>&1 | head -3
+              PGPASSWORD="$DBPASS" "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -c "SELECT 'agent_suggestions='||count(*) FROM agent_suggestions" 2>&1 | head -3
+              PGPASSWORD="$DBPASS" "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -c "SELECT 'agent_approvals='||count(*) FROM agent_approvals" 2>&1 | head -3
+            else
+              echo "(psql not found)"
+            fi
+            echo "=== [diag] redis scheduler keys ==="
+            (redis-cli --scan --pattern 'nuotao:scheduler:*' 2>/dev/null | head -20) || echo "(redis-cli unavailable)"
+            echo "=== [diag] done ==="
