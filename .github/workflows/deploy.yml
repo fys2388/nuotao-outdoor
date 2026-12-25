@@ -738,6 +738,11 @@ jobs:
           username: ${{ env.SERVER_USER }}
           key: ${{ env.SSH_PRIVATE_KEY }}
           port: 22
+          # ★ 必须把 workflow env 显式传给远程 shell。
+          #   否则 infra/deploy-production.sh 里写的 $WOOCOMMERCE_BASE_URL 只会是字面量，
+          #   .env 里会被写成 WOOCOMMERCE_BASE_URL=$WOOCOMMERCE_BASE_URL，
+          #   WooCommerce 同步拿到 "Invalid URL" 并永远导入 0 个商品。
+          envs: WOOCOMMERCE_BASE_URL,WOOCOMMERCE_CONSUMER_KEY,WOOCOMMERCE_CONSUMER_SECRET
           script: |
             set -e
             cd /opt/nuotao-ai-os
