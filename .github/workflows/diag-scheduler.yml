@@ -70,6 +70,37 @@ jobs:
             else
               echo "  (psql not found)"
             fi
+            echo "=== [diag] why zero suggestions: data preconditions ==="
+            PGBIN2=$(command -v psql || echo /usr/bin/psql)
+            if [ -x "$PGBIN2" ]; then
+              DBURL2=$(grep '^DATABASE_URL=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | head -1 | cut -d'=' -f2-)
+              DBUSER2=$(printf '%s' "$DBURL2" | sed -E 's#^[a-z+]*://([^:]+):.*#\1#')
+              DBPASS2=$(printf '%s' "$DBURL2" | sed -E 's#^[a-z+]*://[^:]+:([^@]+)@.*#\1#')
+              export PGPASSWORD="$DBPASS2"
+              Q() { "$PGBIN2" -h localhost -U "$DBUSER2" -d nuotao -t -A -F'|' -c "$1" 2>&1 | head -12; }
+              echo "--- inventory_snapshots: total / available stats ---"
+              Q "SELECT count(*) AS n, coalesce(min(available),-1) AS mn, coalesce(max(available),-1) AS mx, coalesce(round(avg(available),1),-1) AS av FROM inventory_snapshots"
+              echo "--- inventory_snapshots: workspace_id distribution ---"
+              Q "SELECT workspace_id, count(*) FROM inventory_snapshots GROUP BY 1 ORDER BY 2 DESC"
+              echo "--- inventory_snapshots: available distribution ---"
+              Q "SELECT available, count(*) FROM inventory_snapshots GROUP BY 1 ORDER BY 1"
+              echo "--- products: workspace_id distribution ---"
+              Q "SELECT workspace_id, count(*) FROM products GROUP BY 1 ORDER BY 2 DESC"
+              echo "--- products: status distribution ---"
+              Q "SELECT coalesce(status,'(null)'), count(*) FROM products GROUP BY 1 ORDER BY 2 DESC"
+              echo "--- agent_suggestions: total + by status ---"
+              Q "SELECT coalesce(status,'(null)'), count(*) FROM agent_suggestions GROUP BY 1 ORDER BY 2 DESC"
+              echo "--- agent_suggestions: latest 5 ---"
+              Q "SELECT id, agent_id, suggestion_type, status, created_at FROM agent_suggestions ORDER BY created_at DESC LIMIT 5"
+              echo "--- ai_agent_runs: total ---"
+              Q "SELECT count(*) FROM ai_agent_runs"
+              echo "--- orders: total ---"
+              Q "SELECT count(*) FROM orders"
+              unset PGPASSWORD
+            else
+              echo "  (psql not found)"
+            fi
+
             echo "=== [diag] wc env in .env (host only) ==="
             grep -E '^WOOCOMMERCE_(URL|BASE_URL)=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | sed -E 's#(https?://[^/]*).*#\1/...#' | head -4 || echo "  (none)"
             echo "=== [diag] redis scheduler keys ==="

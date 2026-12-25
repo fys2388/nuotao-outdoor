@@ -40,6 +40,20 @@ pip install -e . --quiet 2>/dev/null || pip install -r requirements.txt --quiet 
 
 echo "=== 2.5 .env variable drift check ==="
 ENV_FILE=/opt/nuotao-ai-os/backend/.env
+
+# ★ 向 .env 追加前必须确保它以换行结尾。
+#   历史上有一次写入没带换行，导致生产 .env 里出现
+#   WOOCOMMERCE_URL=https://nuotaooutdoor.comDATABASE_URL=postgresql+asyncpg://...
+#   这种粘连行（两个变量拼成一行），后续读取会拿到被污染的值。
+_ensure_trailing_newline() {
+  _f="$1"
+  [ -f "$_f" ] || return 0
+  [ -s "$_f" ] || return 0
+  if [ -n "$(tail -c 1 "$_f" 2>/dev/null)" ]; then
+    printf '\n' >> "$_f"
+    echo "[env] added missing trailing newline to $_f"
+  fi
+}
 TEMPLATE=/opt/nuotao-ai-os/backend/.env.production.template
 if [ -f "$TEMPLATE" ] && [ -f "$ENV_FILE" ]; then
   MISSING=0
@@ -87,6 +101,7 @@ if [ -n "$WC_KEY" ] && [ -n "$WC_SECRET" ]; then
     echo "WOOCOMMERCE_BASE_URL=${WC_BASE:-https://nuotaooutdoor.com}"
     echo "WOOCOMMERCE_CONSUMER_KEY=${WC_KEY}"
     echo "WOOCOMMERCE_CONSUMER_SECRET=${WC_SECRET}"
+  _ensure_trailing_newline "$ENV_FILE"
   } >> "$ENV_FILE"
   echo "[wc] credentials injected into $ENV_FILE (base_url=${WC_BASE:-https://nuotaooutdoor.com})"
 else
@@ -101,6 +116,7 @@ if [ -n "$WP_USER" ] && [ -n "$WP_PASS" ]; then
   {
     echo "WP_USERNAME=${WP_USER}"
     echo "WP_APPLICATION_PASSWORD=${WP_PASS}"
+  _ensure_trailing_newline "$ENV_FILE"
   } >> "$ENV_FILE"
   echo "[wp] application password credentials injected into $ENV_FILE (user=${WP_USER})"
 else
@@ -112,7 +128,9 @@ ALI_KEY='\$ALI1688_APP_KEY'
 ALI_SECRET='\$ALI1688_APP_SECRET'
 ALI_TOKEN='\$ALI1688_ACCESS_TOKEN'
 if [ -n "$ALI_KEY" ] && [ -n "$ALIKEY" ]; then
+  _ensure_trailing_newline "$ENV_FILE"
   echo "ALI1688_APP_KEY=${ALI_KEY}" >> "$ENV_FILE"
+  _ensure_trailing_newline "$ENV_FILE"
   echo "ALI1688_APP_KEY=${ALIKEY}" >> "$ENV_FILE"
   echo "[1688] key+secret present"
 else
@@ -127,10 +145,15 @@ DASHSCOPE_KEY='\$DASHSCOPE_API_KEY'
 DASHSCOPE_WS='\$DASHSCOPE_WORKSPACE_ID'
 if [ -n "$OPENAI_KEY" ] || [ -n "$VOLC_KEY" ] || [ -n "$DASHSCOPE_KEY" ]; then
   sed -i '/^OPENAI_API_KEY=/d;/^OPENAI_BASE_URL=/d;/^VOLCENGINE_API_KEY=/d;/^DASHSCOPE_API_KEY=/d;/^DASHSCOPE_WORKSPACE_ID=/d' "$ENV_FILE"
+  _ensure_trailing_newline "$ENV_FILE"
   [ -n "$OPENAI_KEY" ] && echo "OPENAI_API_KEY=${OPENAI_KEY}" >> "$ENV_FILE"
+  _ensure_trailing_newline "$ENV_FILE"
   [ -n "$OPENAI_URL" ] && echo "OPENAI_BASE_URL=${OPENAI_URL}" >> "$ENV_FILE"
+  _ensure_trailing_newline "$ENV_FILE"
   [ -n "$VOLC_KEY" ] && echo "VOLCENGINE_API_KEY=${VOLC_KEY}" >> "$ENV_FILE"
+  _ensure_trailing_newline "$ENV_FILE"
   [ -n "$DASHSCOPE_KEY" ] && echo "DASHSCOPE_API_KEY=${DASHSCOPE_KEY}" >> "$ENV_FILE"
+  _ensure_trailing_newline "$ENV_FILE"
   [ -n "$DASHSCOPE_WS" ] && echo "DASHSCOPE_WORKSPACE_ID=${DASHSCOPE_WS}" >> "$ENV_FILE"
   echo "[imggen] keys injected (openai=$([ -n "$OPENAI_KEY" ] && echo yes || echo no), volc=$([ -n "$VOLC_KEY" ] && echo yes || echo no), dash=$([ -n "$DASHSCOPE_KEY" ] && echo yes || echo no))"
 else
@@ -242,6 +265,7 @@ if [ -n "$DB_VAL" ]; then
   fi
   # ★ 不能 2>/dev/null || true：写失败被吞掉时，后端会用旧密码启动失败，
   #   而日志里只剩下一行看不出所以然的 "password authentication failed"。
+  _ensure_trailing_newline "$ENV_FILE"
   if ! printf 'DATABASE_URL=%s\n' "$DB_VAL" >> "$ENV_FILE"; then
     echo "[db] ERROR: failed to append DATABASE_URL to $ENV_FILE (permissions?)"
   fi
