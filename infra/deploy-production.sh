@@ -171,7 +171,7 @@ _verify_db() {
     return 1
   fi
   _VDB_ERR=$(
-    "$_VDB_PY" -c "import asyncio,asyncpg,sys,urllib.parse as u;p=u.urlparse(sys.argv[1].replace('postgresql+asyncpg://','postgresql://'));c=asyncio.run(asyncpg.connect(host=p.hostname or 'localhost',port=p.port or 5432,user=p.username,password=p.password,database=(p.path or '/nuotao').lstrip('/') or 'nuotao'));asyncio.run(c.close())" "$1" 2>&1
+    "$_VDB_PY" -c "import asyncio,asyncpg,sys,urllib.parse as u;p=u.urlparse(sys.argv[1].replace('postgresql+asyncpg://','postgresql://'));L=asyncio.new_event_loop();c=L.run_until_complete(asyncpg.connect(host=p.hostname or 'localhost',port=p.port or 5432,user=p.username,password=p.password,database=(p.path or '/nuotao').lstrip('/') or 'nuotao'));L.run_until_complete(c.close());L.close()" "$1" 2>&1
   ) && return 0
   # 只保留最后一行，避免刷屏
   _VDB_ERR=$(printf '%s\n' "$_VDB_ERR" | tail -1)
