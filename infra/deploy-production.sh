@@ -406,10 +406,26 @@ echo "=== 5. Building frontend ==="
 ) || echo "[swap] setup failed (non-fatal)"
 free -m | head -2 || true
 cd /opt/nuotao-ai-os/frontend
-npm install --silent
-# 限制 Node 堆内存，避免 OOM killer 杀构建进程
-export NODE_OPTIONS="--max-old-space-size=2048"
-npm run build
+# ★ 部署主机没有 npm（已反复确认）。前端产物的权威来源是 CI 的
+#   "Build frontend dist" 步骤，它会把 dist 传到 /opt/nuotao-ai-os/.ci-dist/dist。
+#   没有 npm 时就用那份产物；两者都没有才报错退出，
+#   而不是像以前那样带着旧 dist 继续往下走。
+if command -v npm >/dev/null 2>&1; then
+  npm install --silent
+  # 限制 Node 堆内存，避免 OOM killer 杀构建进程
+  export NODE_OPTIONS="--max-old-space-size=2048"
+  npm run build
+  echo "[frontend] built on server with npm"
+elif [ -f /opt/nuotao-ai-os/.ci-dist/dist/index.html ]; then
+  rm -rf dist
+  cp -r /opt/nuotao-ai-os/.ci-dist/dist dist
+  echo "[frontend] npm absent - using CI-built dist ($(find dist -type f | wc -l) files)"
+else
+  echo "[frontend] ERROR: no npm on host and no CI-built dist at /opt/nuotao-ai-os/.ci-dist/dist"
+  echo "[frontend] refusing to publish a stale dist to /var/www/nuotao"
+  exit 1
+fi
+test -f dist/index.html || { echo "[frontend] ERROR: dist/index.html missing"; exit 1; }
 
 echo "=== 6. Deploying frontend ==="
 rm -rf /var/www/nuotao/*

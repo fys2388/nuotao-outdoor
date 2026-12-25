@@ -703,6 +703,30 @@ jobs:
           echo "Commit: ${{ github.sha }}"
           echo "Deploying to: ${{ env.SERVER_HOST }}"
 
+      # ★ 部署主机没有 Node.js/npm（1.9GB 内存的小主机），
+      #   因此前端必须在 CI 构建好再传上去，否则 deploy-production.sh
+      #   的 `npm run build` 会以 127 退出，而 `cp -r dist/*` 会把旧产物发到生产。
+      - name: Build frontend dist (authoritative, CI-side)
+        run: |
+          set -e
+          cd frontend
+          npm ci --no-audit --no-fund
+          npm run build
+          test -f dist/index.html
+          echo "[ci] frontend/dist built: $(find dist -type f | wc -l) files"
+
+      - name: Upload frontend dist to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ env.SERVER_HOST }}
+          username: ${{ env.SERVER_USER }}
+          key: ${{ env.SSH_PRIVATE_KEY }}
+          port: 22
+          source: "frontend/dist"
+          target: "/opt/nuotao-ai-os/.ci-dist"
+          overwrite: true
+          rm: true
+
       - name: Deploy to server via SSH
         uses: appleboy/ssh-action@v1.0.3
         with:
