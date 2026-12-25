@@ -294,6 +294,41 @@ except Exception as e:
     print("ERROR:", type(e).__name__, str(e)[:160])
 ' 2>&1 | tail -2)
 echo "[db] pydantic resolved: $_PYD"
+
+# \u2605\u2605\u2605 systemd \u7684 Environment= \u4f18\u5148\u7ea7\u3010\u9ad8\u4e8e\u3011EnvironmentFile=\uff0c
+#   \u800c pydantic \u7684\u4f18\u5148\u7ea7\u662f\u73af\u5883\u53d8\u91cf > .env > \u9ed8\u8ba4\u503c\u3002
+#   \u6240\u4ee5\u53ea\u8981 drop-in\uff08\u5982 10-workers.conf\uff09\u6216 unit \u91cc\u5199\u4e86
+#   Environment=DATABASE_URL=...\uff0c\u5c31\u4f1a\u8986\u76d6\u6211\u4eec\u521a\u5199\u5165\u7684\u6b63\u786e\u503c\uff0c
+#   \u800c\u811a\u672c\u91cc\u7528 get_settings() \u6d4b\u8bd5\u65f6\u6ca1\u6709\u90a3\u4e2a\u73af\u5883\u53d8\u91cf\uff0c\u6240\u4ee5\u300c\u9a8c\u8bc1\u901a\u8fc7\u300d\u3002
+DROPDIR=/etc/systemd/system/nuotao-backend.service.d
+echo "[db] drop-in dir: $DROPDIR"
+if [ -d "$DROPDIR" ]; then
+  for _f in "$DROPDIR"/*.conf; do
+    [ -f "$_f" ] || continue
+    echo "[db]   $(basename "$_f"): $(grep -E '^(Environment|EnvironmentFile)=' "$_f" 2>/dev/null | sed -E 's#(://[^:]+:)[^@]*@#\1***@#' | tr '\n' ' ')"
+  done
+  # \u2605 \u6e05\u7406\u4efb\u4f55\u786c\u7f16\u7801\u7684 DATABASE_URL\uff08\u5b83\u5fc5\u5b9a\u5df2\u8fc7\u671f\uff0c\u4e14\u4f1a\u906e\u853d\u6b63\u786e\u503c\uff09
+  _CHANGED=0
+  for _f in "$DROPDIR"/*.conf; do
+    [ -f "$_f" ] || continue
+    if grep -qE 'Environment=.*DATABASE_URL' "$_f" 2>/dev/null; then
+      sed -i -E '/^[[:space:]]*Environment=.*DATABASE_URL/d' "$_f"
+      echo "[db] removed hardcoded Environment=DATABASE_URL from $(basename "$_f")"
+      _CHANGED=1
+    fi
+  done
+  if [ "$_CHANGED" = "1" ]; then
+    systemctl daemon-reload && echo "[db] daemon-reload done after drop-in cleanup"
+  fi
+fi
+# \u540c\u6837\u6e05\u7406\u4e3b unit \u91cc\u7684\u786c\u7f16\u7801\u503c\uff08\u6a21\u677f\u5e94\u53ea\u7528 EnvironmentFile\uff09
+if grep -qE '^Environment=.*DATABASE_URL' /etc/systemd/system/nuotao-backend.service 2>/dev/null; then
+  sed -i -E '/^[[:space:]]*Environment=.*DATABASE_URL/d' /etc/systemd/system/nuotao-backend.service
+  echo "[db] removed hardcoded Environment=DATABASE_URL from nuotao-backend.service"
+  systemctl daemon-reload || true
+fi
+# \u6700\u7ec8\u786e\u8ba4\uff1asystemd \u5c55\u5f00\u540e\u7684\u751f\u6548\u503c\u91cc\u662f\u5426\u8fd8\u6709 DATABASE_URL \u73af\u5883\u53d8\u91cf
+echo "[db] systemd-show env DATABASE_URL: $(systemctl show nuotao-backend -p Environment 2>/dev/null | sed -E 's#(://[^:]+:)[^@]*@#\1***@#' | grep -o 'DATABASE_URL=[^ ]*' | head -1 || echo '(none)')"
 cd /opt/nuotao-ai-os
 
 echo "=== 3.6 Seeding agent config (idempotent) ==="
