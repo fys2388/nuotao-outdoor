@@ -101,7 +101,12 @@ async def _build_queue_stats(session: AsyncSession, workspace_id: UUID) -> dict[
         AgentSuggestion.status == "pending_approval",
     )
 
-    total = (await session.execute(select(func.count()).select_from(base))).scalar() or 0
+    # ★ SQLAlchemy 2.x 的 select_from() 不接受 Select 对象，只接受 Table/alias。
+    #   传 base（一个 select()）会抛 ArgumentError: FROM expression ... expected,
+    #   got <Select object>，使整个 approval_queue_alert 任务每 30 分钟必失败。
+    total = (
+        await session.execute(select(func.count()).select_from(base.subquery()))
+    ).scalar() or 0
     if total == 0:
         return {
             "total": 0,

@@ -71,9 +71,14 @@ echo "=== 2.6 Injecting WooCommerce REST credentials into server .env ==="
 # silently skipped with "WC secrets not configured in this repo" even
 # though the secrets existed. Secret values are masked in run logs.
 ENV_FILE=/opt/nuotao-ai-os/backend/.env
-WC_KEY='\$WOOCOMMERCE_CONSUMER_KEY'
-WC_SECRET='\$WOOCOMMERCE_CONSUMER_SECRET'
-WC_BASE='\$WOOCOMMERCE_BASE_URL'
+# ★ 这三行原本写成 WC_KEY='\$WOOCOMMERCE_CONSUMER_KEY'，即 shell 字面量 "$WOOCOMMERCE_CONSUMER_KEY"。
+#   GitHub Actions 不会替换 $VAR（只替换 ${{ ... }}），且远程 shell 不会展开单引号内容，
+#   于是 .env 里被写成 WOOCOMMERCE_BASE_URL=$WOOCOMMERCE_BASE_URL，
+#   WooCommerce 同步报 "Invalid URL ...: No scheme supplied"，永远导入 0 个商品。
+#   正确做法：由 deploy.yml 的 envs: 把真实值 export 到远程 shell，这里直接引用。
+WC_KEY="${WOOCOMMERCE_CONSUMER_KEY:-}"
+WC_SECRET="${WOOCOMMERCE_CONSUMER_SECRET:-}"
+WC_BASE="${WOOCOMMERCE_BASE_URL:-}" 
 if [ -n "$WC_KEY" ] && [ -n "$WC_SECRET" ]; then
   mkdir -p "$(dirname "$ENV_FILE")"
   touch "$ENV_FILE"
@@ -89,8 +94,8 @@ else
 fi
 
 echo "=== 2.7 Injecting WordPress application password (media upload) ==="
-WP_USER='\$WP_USERNAME'
-WP_PASS='\$WP_APPLICATION_PASSWORD'
+WP_USER="${WP_USERNAME:-}"
+WP_PASS="${WP_APPLICATION_PASSWORD:-}"
 if [ -n "$WP_USER" ] && [ -n "$WP_PASS" ]; then
   sed -i '/^WP_USERNAME=/d;/^WP_APPLICATION_PASSWORD=/d' "$ENV_FILE"
   {
