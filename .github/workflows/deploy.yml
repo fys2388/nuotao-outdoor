@@ -724,6 +724,10 @@ jobs:
           port: 22
           source: "frontend/dist"
           target: "/opt/nuotao-ai-os/.ci-dist"
+          # ★ 不加 strip_components 时 drone-scp 会保留完整相对路径，
+          #   落到 /opt/nuotao-ai-os/.ci-dist/frontend/dist，而部署脚本找的是 .ci-dist/dist。
+          #   剥掉 1 层后刚好是 .ci-dist/dist/index.html。
+          strip_components: 1
           overwrite: true
           rm: true
 
