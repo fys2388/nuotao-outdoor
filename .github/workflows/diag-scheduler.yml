@@ -49,6 +49,29 @@ jobs:
             else
               echo "(psql not found)"
             fi
+            echo "=== [diag] db inventory/orders/products detail ==="
+            PGBIN=$(command -v psql || echo /usr/bin/psql)
+            if [ -x "$PGBIN" ]; then
+              DBURL=$(grep '^DATABASE_URL=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | head -1 | cut -d'=' -f2-)
+              DBUSER=$(printf '%s' "$DBURL" | sed -E 's#^[a-z+]*://([^:]+):.*#\1#')
+              DBPASS=$(printf '%s' "$DBURL" | sed -E 's#^[a-z+]*://[^:]+:([^@]+)@.*#\1#')
+              export PGPASSWORD="$DBPASS"
+              echo "--- products by source ---"
+              "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -F'|' -c "SELECT source, count(*) FROM products GROUP BY source ORDER BY 2 DESC" 2>&1 | head -10
+              echo "--- products by source+date ---"
+              "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -F'|' -c "SELECT source, created_at::date AS d, count(*) FROM products GROUP BY 1,2 ORDER BY 2 DESC LIMIT 12" 2>&1 | head -14
+              echo "--- sample products ---"
+              "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -F'|' -c "SELECT source, left(title, 28), created_at::date FROM products ORDER BY created_at DESC LIMIT 8" 2>&1 | head -10
+              echo "--- inventory ---"
+              "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -F'|' -c "SELECT count(*), min(created_at::date), max(created_at::date) FROM inventory" 2>&1 | head -4
+              echo "--- orders ---"
+              "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -F'|' -c "SELECT count(*) FROM orders" 2>&1 | head -3
+              unset PGPASSWORD
+            else
+              echo "  (psql not found)"
+            fi
+            echo "=== [diag] wc env in .env (host only) ==="
+            grep -E '^WOOCOMMERCE_(URL|BASE_URL)=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | sed -E 's#(https?://[^/]*).*#\1/...#' | head -4 || echo "  (none)"
             echo "=== [diag] redis scheduler keys ==="
             (redis-cli --scan --pattern 'nuotao:scheduler:*' 2>/dev/null | head -20) || echo "(redis-cli unavailable)"
             echo "=== [diag] done ==="
