@@ -16,6 +16,22 @@ env:
   WOOCOMMERCE_BASE_URL: ${{ secrets.WOOCOMMERCE_BASE_URL }}
   WOOCOMMERCE_CONSUMER_KEY: ${{ secrets.WOOCOMMERCE_CONSUMER_KEY }}
   WOOCOMMERCE_CONSUMER_SECRET: ${{ secrets.WOOCOMMERCE_CONSUMER_SECRET }}
+  # ★ LLM 与图片生成依赖的 key。之前这些变量在 workflow env 里根本不存在，
+  #   而 deploy-production.sh 又用 '\$X' 写成字面量，两个错误叠加后
+  #   .env 里的 OPENAI_API_KEY 等全是字面量，LLM 完全不可用。
+  OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+  OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+  VOLCENGINE_API_KEY: ${{ secrets.VOLCENGINE_API_KEY }}
+  DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+  DASHSCOPE_WORKSPACE_ID: ${{ secrets.DASHSCOPE_WORKSPACE_ID }}
+  SENSENOVA_API_KEY: ${{ secrets.SENSENOVA_API_KEY }}
+  # ★ config.py 默认 llm_provider=sensenova，但仓库 Secrets 里只有 OPENAI_API_KEY（无 SENSENOVA）。
+  #   默认 provider 无 key 可用会让所有 Agent 的 LLM 调用失败。
+  #   这里显式指定为实际已配置的 provider；若以后补了 SENSENOVA，改这一行即可。
+  LLM_PROVIDER: openai
+  ALI1688_APP_KEY: ${{ secrets.ALI1688_APP_KEY }}
+  ALI1688_APP_SECRET: ${{ secrets.ALI1688_APP_SECRET }}
+  ALI1688_ACCESS_TOKEN: ${{ secrets.ALI1688_ACCESS_TOKEN }}
 
 jobs:
   ci-gate:
@@ -742,7 +758,12 @@ jobs:
           #   否则 infra/deploy-production.sh 里写的 $WOOCOMMERCE_BASE_URL 只会是字面量，
           #   .env 里会被写成 WOOCOMMERCE_BASE_URL=$WOOCOMMERCE_BASE_URL，
           #   WooCommerce 同步拿到 "Invalid URL" 并永远导入 0 个商品。
-          envs: WOOCOMMERCE_BASE_URL,WOOCOMMERCE_CONSUMER_KEY,WOOCOMMERCE_CONSUMER_SECRET
+          envs: >-
+            WOOCOMMERCE_BASE_URL,WOOCOMMERCE_CONSUMER_KEY,WOOCOMMERCE_CONSUMER_SECRET,
+            OPENAI_API_KEY,OPENAI_BASE_URL,VOLCENGINE_API_KEY,
+            DASHSCOPE_API_KEY,DASHSCOPE_WORKSPACE_ID,SENSENOVA_API_KEY,
+            ALI1688_APP_KEY,ALI1688_APP_SECRET,ALI1688_ACCESS_TOKEN,
+            LLM_PROVIDER
           script: |
             set -e
             cd /opt/nuotao-ai-os

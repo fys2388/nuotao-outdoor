@@ -124,9 +124,13 @@ else
 fi
 
 echo "=== 2.7.5 Injecting 1688 Open API credentials ==="
-ALI_KEY='\$ALI1688_APP_KEY'
-ALI_SECRET='\$ALI1688_APP_SECRET'
-ALI_TOKEN='\$ALI1688_ACCESS_TOKEN'
+# ★ 原本写成 ALI_KEY='\$ALI1688_APP_KEY'（即 shell 字面量）。
+#   GitHub Actions 不会展开 $VAR，远程 shell 也不展开单引号内容，
+#   于是 .env 里落盘的是字面量 API key，导致所有依赖它的能力失效。
+#   修正：用真实环境变量（由 deploy.yml 的 envs: 传入）。
+ALI_KEY="${ALI1688_APP_KEY:-}"
+ALI_SECRET="${ALI1688_APP_SECRET:-}"
+ALI_TOKEN="${ALI1688_ACCESS_TOKEN:-}"
 if [ -n "$ALI_KEY" ] && [ -n "$ALIKEY" ]; then
   _ensure_trailing_newline "$ENV_FILE"
   echo "ALI1688_APP_KEY=${ALI_KEY}" >> "$ENV_FILE"
@@ -138,11 +142,11 @@ else
 fi
 
 echo "=== 2.8 Injecting image generation API keys ==="
-OPENAI_KEY='\$OPENAI_API_KEY'
-OPENAI_URL='\$OPENAI_BASE_URL'
-VOLC_KEY='\$VOLCENGINE_API_KEY'
-DASHSCOPE_KEY='\$DASHSCOPE_API_KEY'
-DASHSCOPE_WS='\$DASHSCOPE_WORKSPACE_ID'
+OPENAI_KEY="${OPENAI_API_KEY:-}"
+OPENAI_URL="${OPENAI_BASE_URL:-}"
+VOLC_KEY="${VOLCENGINE_API_KEY:-}"
+DASHSCOPE_KEY="${DASHSCOPE_API_KEY:-}"
+DASHSCOPE_WS="${DASHSCOPE_WORKSPACE_ID:-}"
 if [ -n "$OPENAI_KEY" ] || [ -n "$VOLC_KEY" ] || [ -n "$DASHSCOPE_KEY" ]; then
   sed -i '/^OPENAI_API_KEY=/d;/^OPENAI_BASE_URL=/d;/^VOLCENGINE_API_KEY=/d;/^DASHSCOPE_API_KEY=/d;/^DASHSCOPE_WORKSPACE_ID=/d' "$ENV_FILE"
   _ensure_trailing_newline "$ENV_FILE"
@@ -155,6 +159,24 @@ if [ -n "$OPENAI_KEY" ] || [ -n "$VOLC_KEY" ] || [ -n "$DASHSCOPE_KEY" ]; then
   [ -n "$DASHSCOPE_KEY" ] && echo "DASHSCOPE_API_KEY=${DASHSCOPE_KEY}" >> "$ENV_FILE"
   _ensure_trailing_newline "$ENV_FILE"
   [ -n "$DASHSCOPE_WS" ] && echo "DASHSCOPE_WORKSPACE_ID=${DASHSCOPE_WS}" >> "$ENV_FILE"
+  # ★ llm_provider 默认是 sensenova（config.py:162），但上面只注入了
+  #   OPENAI / VOLC / DASHSCOPE。缺 SENSENOVA_API_KEY 时，默认 provider 无 key 可用，
+  #   所有 Agent 的 LLM 调用会直接失败。
+  if [ -n "${SENSENOVA_API_KEY:-}" ]; then
+    sed -i '/^SENSENOVA_API_KEY=/d' "$ENV_FILE"
+    _ensure_trailing_newline "$ENV_FILE"
+    echo "SENSENOVA_API_KEY=${SENSENOVA_API_KEY}" >> "$ENV_FILE"
+    echo "[llm] SENSENOVA_API_KEY injected"
+  else
+    echo "[llm] SENSENOVA_API_KEY not in secrets (llm_provider=sensenova may be unusable)"
+  fi
+  # ★ 显式固定 provider，避免默认值与实际可用 key 不匹配
+  if [ -n "${LLM_PROVIDER:-}" ]; then
+    sed -i '/^LLM_PROVIDER=/d' "$ENV_FILE"
+    _ensure_trailing_newline "$ENV_FILE"
+    echo "LLM_PROVIDER=${LLM_PROVIDER}" >> "$ENV_FILE"
+    echo "[llm] LLM_PROVIDER=${LLM_PROVIDER}"
+  fi
   echo "[imggen] keys injected (openai=$([ -n "$OPENAI_KEY" ] && echo yes || echo no), volc=$([ -n "$VOLC_KEY" ] && echo yes || echo no), dash=$([ -n "$DASHSCOPE_KEY" ] && echo yes || echo no))"
 else
   echo "[imggen] No image gen API keys in GitHub Secrets (may already be in server .env)"
