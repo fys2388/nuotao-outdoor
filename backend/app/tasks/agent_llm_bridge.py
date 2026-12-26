@@ -41,6 +41,8 @@ AGENT_SUGGESTION_TYPE = {
     "customer_manager": "customer_operation",
     "product_analyst": "product_optimization",
     "business_analyst": "business_insight",
+    # B2B 询盘跟进（b2b_leads → 跟进建议）
+    "b2b_sales_agent": "b2b_sales_follow_up",
 }
 
 

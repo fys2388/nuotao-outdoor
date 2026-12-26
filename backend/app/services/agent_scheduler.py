@@ -186,6 +186,24 @@ async def b2b_lead_notify_pending(session: AsyncSession) -> dict[str, Any]:
 
 
 @register_scheduled_task(
+    "b2b_lead_analysis",
+    interval_minutes=60,
+    description="B2B 询盘线索 AI 分析：产出跟进建议（每60分钟）",
+)
+async def b2b_lead_analysis_task(session: AsyncSession) -> dict[str, Any]:
+    """让 AI 参与 B2B 询盘跟进。
+
+    ``b2b_agents`` 里的三个分析函数依赖 RFQ / 发票（当前均为 0 条），
+    无法对仅有 2 条的询盘线索工作。本任务基于 ``b2b_leads`` 的脱敏字段
+    （不含联系人姓名/邮箱/电话）调用 LLM，产出可执行的跟进建议。
+    """
+    from app.core.workspace import DEFAULT_WORKSPACE_ID
+    from app.tasks.b2b_lead_analysis import run_b2b_lead_analysis
+
+    return await run_b2b_lead_analysis(session, workspace_id=DEFAULT_WORKSPACE_ID)
+
+
+@register_scheduled_task(
     "execute_pending_suggestions",
     interval_minutes=15,
     description="批量执行所有已审批待执行的建议（每15分钟）",
