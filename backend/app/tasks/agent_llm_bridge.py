@@ -181,20 +181,44 @@ async def run_agent_llm_analysis(
         )
         out = result if isinstance(result, dict) else getattr(result, "__dict__", {})
 
-        # LLM 的 action_items → 待审批建议（闭环的最后一步）
+        # ★ run_generic_agent 只用 flush、不 commit：只要中间有一步失败
+        #   （LLM 失败后写审计、或大 context 写 JSONB 超限），事务就变成
+        #   aborted，之后任何 SQL 都报 "current transaction is aborted"，
+        #   建议永远写不进去。这里先落盘、失败则回滚，保证写建议时事务干净。
+        try:
+            await session.commit()
+        except Exception as commit_exc:  # noqa: BLE001
+            logger.warning("LLM 审计落盘失败，回滚后继续: %s", commit_exc)
+            await session.rollback()
+
         output = out.get("output")
-        created = await persist_llm_action_items(
-            session,
-            agent_id=agent_id,
-            workspace_id=workspace_id,
-            output=output if isinstance(output, dict) else None,
-        )
+        output = output if isinstance(output, dict) else None
+        run_error = out.get("error")
+
+        created = 0
+        if output and not run_error:
+            created = await persist_llm_action_items(
+                session,
+                agent_id=agent_id,
+                workspace_id=workspace_id,
+                output=output,
+            )
+            try:
+                await session.commit()
+            except Exception as commit_exc:  # noqa: BLE001
+                logger.warning("建议入库提交失败: %s", commit_exc)
+                await session.rollback()
+                created = 0
 
         return {
-            "ok": True,
+            # ok 以「LLM 真的产出了结构化输出」为准：
+            # run_generic_agent 把失败记在 output.error 里而不抛异常，
+            # 只看没抛异常会把失败误报成成功。
+            "ok": bool(output) and not run_error,
             "agent_id": agent_id,
             "result_keys": list(out.keys())[:8],
             "suggestions_created": created,
+            "error": str(run_error)[:200] if run_error else None,
         }
     except Exception as exc:  # noqa: BLE001 - 不阻断规则分支
         logger.warning("LLM 分析失败 agent=%s: %s", agent_id, exc)
