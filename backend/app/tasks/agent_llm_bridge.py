@@ -85,70 +85,79 @@ async def persist_llm_action_items(
 
     import hashlib
 
+    from app.core.database import async_session_factory
     from app.services import agent_suggestion_service
 
     suggestion_type = AGENT_SUGGESTION_TYPE.get(agent_id, "other")
     summary = str(output.get("summary") or "").strip()
 
+    # ★ 用独立 session：run_generic_agent 只 flush 不 commit，任何一步失败都会
+    #   把调用方的事务留成 aborted 状态；而 create_suggestion 内部用
+    #   `session.begin_nested()`（SAVEPOINT）做幂等，aborted 事务里连 SAVEPOINT
+    #   都建不出来，dedup SELECT 直接报 "current transaction is aborted"，
+    #   建议永远写不进去。这里开一条干净连接，与调用方事务完全隔离。
     created = 0
-    for item in items[:max_items]:
-        if not isinstance(item, dict):
-            continue
-        action = str(item.get("action") or "").strip()
-        if not action:
-            continue
+    async with async_session_factory() as own:
+        for item in items[:max_items]:
+            if not isinstance(item, dict):
+                continue
+            action = str(item.get("action") or "").strip()
+            if not action:
+                continue
 
-        priority = str(item.get("priority") or "medium").strip().lower()
-        if priority not in ("high", "medium", "low"):
-            priority = "medium"
+            priority = str(item.get("priority") or "medium").strip().lower()
+            if priority not in ("high", "medium", "low"):
+                priority = "medium"
 
-        digest = hashlib.sha256(f"{agent_id}:{action}".encode("utf-8")).hexdigest()[:32]
+            digest = hashlib.sha256(
+                f"{agent_id}:{action}".encode("utf-8")
+            ).hexdigest()[:32]
 
-        description_parts: list[str] = []
-        if summary:
-            description_parts.append(summary)
-        description_parts.append(f"建议动作：{action}")
-        for key, label in (
-            ("expected_impact", "预期影响"),
-            ("basis", "依据"),
-            ("formula", "测算"),
-            ("timeline", "时间窗"),
-        ):
-            value = str(item.get(key) or "").strip()
-            if value:
-                description_parts.append(f"{label}：{value}")
+            description_parts: list[str] = []
+            if summary:
+                description_parts.append(summary)
+            description_parts.append(f"建议动作：{action}")
+            for key, label in (
+                ("expected_impact", "预期影响"),
+                ("basis", "依据"),
+                ("formula", "测算"),
+                ("timeline", "时间窗"),
+            ):
+                value = str(item.get(key) or "").strip()
+                if value:
+                    description_parts.append(f"{label}：{value}")
 
-        try:
-            await agent_suggestion_service.create_suggestion(
-                session,
-                agent_id=agent_id,
-                suggestion_type=suggestion_type,
-                title=action[:120],
-                description="\n".join(description_parts)[:2000],
-                execution_params={
-                    "action": action,
-                    "basis": item.get("basis"),
-                    "formula": item.get("formula"),
-                    "timeline": item.get("timeline"),
-                    "source": "llm_action_item",
-                },
-                execution_action="manual_review",
-                expected_impact=(str(item.get("expected_impact") or "")[:500] or None),
-                priority=priority,
-                risk_level="medium",
-                workspace_id=workspace_id,
-                source="agent_llm",
-                auto_approve=False,
-                dedup_key=f"{agent_id}:llm:{digest}",
-            )
-            created += 1
-        except Exception as exc:  # 单条失败不影响其余
-            logger.warning(
-                "LLM 建议入库失败 agent=%s action=%s: %s",
-                agent_id,
-                action[:40],
-                exc,
-            )
+            try:
+                await agent_suggestion_service.create_suggestion(
+                    own,
+                    agent_id=agent_id,
+                    suggestion_type=suggestion_type,
+                    title=action[:120],
+                    description="\n".join(description_parts)[:2000],
+                    execution_params={
+                        "action": action,
+                        "basis": item.get("basis"),
+                        "formula": item.get("formula"),
+                        "timeline": item.get("timeline"),
+                        "source": "llm_action_item",
+                    },
+                    execution_action="manual_review",
+                    expected_impact=(str(item.get("expected_impact") or "")[:500] or None),
+                    priority=priority,
+                    risk_level="medium",
+                    workspace_id=workspace_id,
+                    source="agent_llm",
+                    auto_approve=False,
+                    dedup_key=f"{agent_id}:llm:{digest}",
+                )
+                created += 1
+            except Exception as exc:  # 单条失败不影响其余
+                logger.warning(
+                    "LLM 建议入库失败 agent=%s action=%s: %s",
+                    agent_id,
+                    action[:40],
+                    exc,
+                )
 
     return created
 
