@@ -31,6 +31,66 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def _feishu_webhook_url() -> str:
+    """飞书群机器人 webhook。
+
+    优先环境变量 ``FEISHU_WEBHOOK_URL``；未设置时复用
+    ``feishu_approval_service`` 的同一常量，保证与审批通知走同一个群。
+    """
+    import os
+
+    url = (os.getenv("FEISHU_WEBHOOK_URL") or "").strip()
+    if url:
+        return url
+    try:
+        from app.services.feishu_approval_service import FEISHU_WEBHOOK_URL
+
+        return (FEISHU_WEBHOOK_URL or "").strip()
+    except Exception:  # 模块不可用时视为未配置，不阻断线索落库
+        return ""
+
+
+async def _notify_via_feishu(lead) -> dict[str, Any]:
+    """通过飞书群机器人推送新询盘提醒。
+
+    与邮件通道互补：邮件依赖 SMTP + 收件人配置（当前生产均未配置），
+    飞书 webhook 只需一个 URL 即可工作。
+
+    消息里**不包含联系人姓名/邮箱/电话**，只给参考号、公司、国家、业务类型
+    与受保护的控制台链接 —— 与邮件通道的脱敏口径一致。
+    """
+    url = _feishu_webhook_url()
+    if not url:
+        return {"channel": "feishu", "success": False, "error": "no_webhook_configured"}
+
+    text = (
+        f"【B2B 新询盘】{lead.reference_number}\n"
+        f"公司: {lead.company_name}\n"
+        f"国家: {lead.country}\n"
+        f"业务类型: {lead.business_type}\n"
+        f"请在控制台查看并处理: {_lead_detail_url(lead.id)}"
+    )
+    try:
+        import requests
+
+        resp = requests.post(
+            url,
+            json={"msg_type": "text", "content": {"text": text}},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("code") == 0 or data.get("StatusCode") == 0:
+                return {"channel": "feishu", "success": True}
+        return {
+            "channel": "feishu",
+            "success": False,
+            "error": f"http {resp.status_code}: {resp.text[:120]}",
+        }
+    except Exception as exc:  # 通知失败绝不能影响线索落库
+        return {"channel": "feishu", "success": False, "error": str(exc)[:200]}
+
 # M2.5.5 security: the Subject line interpolates visitor-submitted fields
 # (company_name). SMTP headers must never contain CR/LF or NUL/Tab (header
 # injection into Bcc/Cc/To). We strip control chars for the header copy only;
@@ -75,10 +135,10 @@ async def notify_new_lead(db: AsyncSession, lead) -> dict[str, Any]:
     recipients = _recipients()
     if not recipients:
         logger.info(
-            "B2B lead notification skipped (no recipient configured): %s",
+            "B2B lead email notification skipped (no recipient configured): %s; "
+            "falling back to Feishu webhook",
             lead.reference_number,
         )
-        return {"skipped": True, "reason": "no_recipient_configured", "recipients": []}
 
     # Lazy import to avoid a hard dependency cycle at module load.
     from app.services.email_service import get_email_service
@@ -109,20 +169,30 @@ async def notify_new_lead(db: AsyncSession, lead) -> dict[str, Any]:
 
     results: list[dict[str, Any]] = []
     any_success = False
-    email_service = get_email_service()
-    for to_email in recipients:
-        try:
-            result = await email_service.send_email(
-                to_email=to_email,
-                subject=subject,
-                html_content=html_content,
-                text_content=text_content,
-                metadata={"lead_id": str(lead.id), "reference_number": lead.reference_number},
-            )
-        except Exception as exc:  # never propagate: notification must not roll back the lead
-            result = {"to": to_email, "success": False, "error": str(exc)}
-        results.append(result)
-        if result.get("success"):
+    if recipients:
+        email_service = get_email_service()
+        for to_email in recipients:
+            try:
+                result = await email_service.send_email(
+                    to_email=to_email,
+                    subject=subject,
+                    html_content=html_content,
+                    text_content=text_content,
+                    metadata={"lead_id": str(lead.id), "reference_number": lead.reference_number},
+                )
+            except Exception as exc:  # never propagate: notification must not roll back the lead
+                result = {"to": to_email, "success": False, "error": str(exc)}
+            results.append(result)
+            if result.get("success"):
+                any_success = True
+
+    # 邮件通道不可用（未配 SMTP / 未配收件人 / 全部失败）时走飞书兜底。
+    # 生产实测 SMTP 与 b2b_lead_notify_emails 均未配置：若不兜底，
+    # 真实询盘会静默躺在库里无人知晓（email_service 的 mock 模式还返回 success）。
+    if not any_success:
+        feishu_result = await _notify_via_feishu(lead)
+        results.append(feishu_result)
+        if feishu_result.get("success"):
             any_success = True
 
     # M440-05: record notification lifecycle on the lead so failures are
@@ -163,3 +233,60 @@ async def notify_new_lead(db: AsyncSession, lead) -> dict[str, Any]:
         "recipients": recipients,
         "results": results,
     }
+
+
+async def retry_pending_lead_notifications(
+    db: AsyncSession,
+    *,
+    limit: int = 10,
+    max_attempts: int = 5,
+) -> dict[str, Any]:
+    """补发历史未通知的 B2B 线索。
+
+    生产实测：``b2b_lead_notify_emails`` 与 SMTP 均未配置，线索提交时通知被
+    跳过，``notify_status`` 一直是 ``None``。本函数由调度器周期调用，把历史
+    线索补发到飞书通道；连续 ``max_attempts`` 次仍失败才放弃，避免无限重试。
+    """
+    from sqlalchemy import or_, select
+
+    from app.core.workspace import DEFAULT_WORKSPACE_ID
+    from app.models.b2b_leads import B2BLead
+
+    rows = (
+        (
+            await db.execute(
+                select(B2BLead)
+                .where(
+                    B2BLead.workspace_id == DEFAULT_WORKSPACE_ID,
+                    or_(
+                        B2BLead.notify_status.is_(None),
+                        B2BLead.notify_status == "failed",
+                    ),
+                    or_(
+                        B2BLead.notify_attempts.is_(None),
+                        B2BLead.notify_attempts < max_attempts,
+                    ),
+                )
+                .order_by(B2BLead.created_at.asc())
+                .limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    sent = 0
+    failed = 0
+    for lead in rows:
+        try:
+            result = await notify_new_lead(db, lead)
+        except Exception as exc:  # 单条失败不阻断其余
+            logger.warning("补发 B2B 线索通知失败 %s: %s", lead.reference_number, exc)
+            failed += 1
+            continue
+        if result.get("success"):
+            sent += 1
+        else:
+            failed += 1
+
+    return {"scanned": len(rows), "sent": sent, "failed": failed}
