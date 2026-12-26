@@ -34,6 +34,15 @@ AGENT_LLM_DISPATCH = {
     "customer_manager": "app.agents.customer_manager:analyze_customer",
 }
 
+# Agent → 建议类型（必须落在 SUGGESTION_TYPES 里，否则会被降级成 other）
+AGENT_SUGGESTION_TYPE = {
+    "marketing_manager": "marketing_optimization",
+    "supply_chain_manager": "supply_chain",
+    "customer_manager": "customer_operation",
+    "product_analyst": "product_optimization",
+    "business_analyst": "business_insight",
+}
+
 
 def _load_callable(spec: str):
     """按 ``module:function`` 动态导入（延迟导入避免循环依赖）。"""
@@ -42,6 +51,106 @@ def _load_callable(spec: str):
     mod_name, fn_name = spec.split(":")
     mod = importlib.import_module(mod_name)
     return getattr(mod, fn_name)
+
+
+async def persist_llm_action_items(
+    session: AsyncSession,
+    *,
+    agent_id: str,
+    workspace_id: UUID,
+    output: dict[str, Any] | None,
+    max_items: int = 10,
+) -> int:
+    """把 LLM 输出的 ``action_items`` 转成 ``agent_suggestions``（待人工审批）。
+
+    为什么需要这一步
+    ----------------
+    生产实测 ``ai_agent_runs`` 已有 60 条记录，但 ``agent_suggestions`` 一直是 0：
+    ``run_generic_agent`` 只把结构化输出写进审计表，**没有转成可执行建议**。
+    结果是 AI 每天"分析"了，运营在审批队列里却什么都看不到 —— 闭环断在这里。
+
+    安全边界（AGENTS.md §3.1）
+    --------------------------
+    * ``auto_approve=False``：LLM 建议一律进人工审批，不自动执行
+    * ``execution_action="manual_review"``：不绑定任何自动执行器
+    * ``risk_level="medium"``：保守分级
+    * ``dedup_key`` 基于 ``agent_id + action`` 哈希，同一建议不会重复入库
+    """
+    if not isinstance(output, dict):
+        return 0
+
+    items = output.get("action_items")
+    if not isinstance(items, list) or not items:
+        return 0
+
+    import hashlib
+
+    from app.services import agent_suggestion_service
+
+    suggestion_type = AGENT_SUGGESTION_TYPE.get(agent_id, "other")
+    summary = str(output.get("summary") or "").strip()
+
+    created = 0
+    for item in items[:max_items]:
+        if not isinstance(item, dict):
+            continue
+        action = str(item.get("action") or "").strip()
+        if not action:
+            continue
+
+        priority = str(item.get("priority") or "medium").strip().lower()
+        if priority not in ("high", "medium", "low"):
+            priority = "medium"
+
+        digest = hashlib.sha256(f"{agent_id}:{action}".encode("utf-8")).hexdigest()[:32]
+
+        description_parts: list[str] = []
+        if summary:
+            description_parts.append(summary)
+        description_parts.append(f"建议动作：{action}")
+        for key, label in (
+            ("expected_impact", "预期影响"),
+            ("basis", "依据"),
+            ("formula", "测算"),
+            ("timeline", "时间窗"),
+        ):
+            value = str(item.get(key) or "").strip()
+            if value:
+                description_parts.append(f"{label}：{value}")
+
+        try:
+            await agent_suggestion_service.create_suggestion(
+                session,
+                agent_id=agent_id,
+                suggestion_type=suggestion_type,
+                title=action[:120],
+                description="\n".join(description_parts)[:2000],
+                execution_params={
+                    "action": action,
+                    "basis": item.get("basis"),
+                    "formula": item.get("formula"),
+                    "timeline": item.get("timeline"),
+                    "source": "llm_action_item",
+                },
+                execution_action="manual_review",
+                expected_impact=(str(item.get("expected_impact") or "")[:500] or None),
+                priority=priority,
+                risk_level="medium",
+                workspace_id=workspace_id,
+                source="agent_llm",
+                auto_approve=False,
+                dedup_key=f"{agent_id}:llm:{digest}",
+            )
+            created += 1
+        except Exception as exc:  # 单条失败不影响其余
+            logger.warning(
+                "LLM 建议入库失败 agent=%s action=%s: %s",
+                agent_id,
+                action[:40],
+                exc,
+            )
+
+    return created
 
 
 async def run_agent_llm_analysis(
@@ -71,10 +180,21 @@ async def run_agent_llm_analysis(
             persist=True,
         )
         out = result if isinstance(result, dict) else getattr(result, "__dict__", {})
+
+        # LLM 的 action_items → 待审批建议（闭环的最后一步）
+        output = out.get("output")
+        created = await persist_llm_action_items(
+            session,
+            agent_id=agent_id,
+            workspace_id=workspace_id,
+            output=output if isinstance(output, dict) else None,
+        )
+
         return {
             "ok": True,
             "agent_id": agent_id,
             "result_keys": list(out.keys())[:8],
+            "suggestions_created": created,
         }
     except Exception as exc:  # noqa: BLE001 - 不阻断规则分支
         logger.warning("LLM 分析失败 agent=%s: %s", agent_id, exc)
