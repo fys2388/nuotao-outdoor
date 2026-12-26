@@ -174,7 +174,12 @@ class Settings(BaseSettings):
     sensenova_api_key: str = ""
     sensenova_base_url: str = "https://token.sensenova.cn/v1"
     sensenova_default_model: str = "sensenova-6.8-flash-lite"
-    llm_timeout_seconds: float = 60.0
+    # ★ 60s 实测不足：sensenova 是推理模型，先吐 reasoning 再吐 content，
+    #   供应链/营销这类带大上下文（inventory_diagnostic 等）的分析会超时，
+    #   表现为 "provider 'sensenova' timed out"，随后 fallback 也失败，
+    #   导致 ai_agent_runs 有记录但 agent_suggestions 永远为 0。
+    #   180s 给推理模型留足时间；仍可通过 LLM_TIMEOUT_SECONDS 覆盖。
+    llm_timeout_seconds: float = 180.0
     llm_max_tokens: int = 4000
     # Client-side concurrency cap for LLM calls. Without it, many agents
     # calling the gateway at once exceed the provider's per-minute rate
