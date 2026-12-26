@@ -162,6 +162,44 @@ async def persist_llm_action_items(
     return created
 
 
+async def _notify_new_suggestions(
+    agent_id: str,
+    created: int,
+    output: dict[str, Any],
+) -> None:
+    """新建议产生后推送飞书，让 Owner 不必主动打开后台。
+
+    复用 ``b2b_lead_notification._send_text_via_app_api``（自建应用 API，
+    生产已打通；群机器人 webhook 已被禁用）。
+    """
+    if created <= 0:
+        return
+    try:
+        import asyncio
+
+        from app.core.config import settings
+        from app.services.b2b_lead_notification import _send_text_via_app_api
+
+        items = output.get("action_items") or []
+        lines: list[str] = []
+        for it in items[:5]:
+            if isinstance(it, dict):
+                title = str(it.get("action") or "")[:80]
+                if title:
+                    lines.append(f"- {title}")
+
+        base = (settings.console_base_url or "").rstrip("/")
+        text = (
+            f"【AI 新建议】{agent_id} 产出 {created} 条待审批建议\n"
+            + "\n".join(lines)
+            + f"\n\n请在控制台审批: {base}/ai/suggestions"
+        )
+        # _send_text_via_app_api 用 requests 同步调用，放到线程里避免阻塞事件循环
+        await asyncio.to_thread(_send_text_via_app_api, text)
+    except Exception as exc:  # 通知失败不影响建议入库
+        logger.warning("新建议飞书通知失败: %s", exc)
+
+
 async def run_agent_llm_analysis(
     session: AsyncSession,
     *,
@@ -218,6 +256,10 @@ async def run_agent_llm_analysis(
                 logger.warning("建议入库提交失败: %s", commit_exc)
                 await session.rollback()
                 created = 0
+
+        # 新建议推送飞书：Owner 不必主动打开后台才知道有建议待审
+        if created > 0:
+            await _notify_new_suggestions(agent_id, created, output or {})
 
         return {
             # ok 以「LLM 真的产出了结构化输出」为准：
