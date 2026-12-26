@@ -235,6 +235,27 @@ async def approval_queue_alert_task(session: AsyncSession) -> dict[str, Any]:
     return await run_approval_queue_alert(session)
 
 
+@register_scheduled_task(
+    "selection_ai_batch",
+    interval_minutes=180,
+    description="AI 选品批量评估：对 candidate 商品跑 LangGraph 流水线，产出待审批建议（每3小时）",
+)
+async def selection_ai_batch_task(session: AsyncSession) -> dict[str, Any]:
+    """让 AI 真正参与选品决策。
+
+    此前 scheduler 里的三个 Agent 任务（产品/营销/供应链经理）走的是
+    ``daily_agents.py`` 的规则分支：``if low_stock: 创建建议``，
+    既不调用 LLM，也不写 ``ai_agent_runs``（生产实测 ``ai_agent_runs`` 长期为 0）。
+
+    本任务改为驱动 ``selection_pipeline``（LangGraph + LLM 网关），
+    真正调用模型产出评估，并写全链路审计记录。
+    产出状态为 ``waiting_approval``，进入人工审批队列，不自动执行业务动作。
+    """
+    from app.tasks.selection_ai_batch import run_selection_ai_batch
+
+    return await run_selection_ai_batch(session)
+
+
 def _parse_last_run(raw: str) -> datetime:
     """Parse a persisted last_run into an aware UTC datetime.
 
