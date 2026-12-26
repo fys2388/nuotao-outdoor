@@ -6,12 +6,13 @@
  * 不新建独立 admin 系统，不通过公开路由暴露内部线索详情。
  * Spec: reports/b2b/CHATGPT_M25_SPEC.md (M2.5.2)
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Card, Table, Button, Drawer, Input, Select, Tag, Space, Typography,
   Descriptions, Form, Modal, Badge, message,
 } from 'antd';
 import { ReloadOutlined, CheckOutlined, UserOutlined } from '@ant-design/icons';
+import { useParams } from 'react-router-dom';
 import { api } from '../api/client';
 
 const { Title, Text } = Typography;
@@ -55,6 +56,9 @@ interface ListResponse<T> {
 }
 
 const B2BLeadsPage: React.FC = () => {
+  // 支持从飞书通知/邮件直达某条询盘：路由 /b2b/leads/:id 会自动展开该条详情。
+  const { id: routeLeadId } = useParams<{ id: string }>();
+  const routeLeadOpened = useRef(false);
   const [leads, setLeads] = useState<Lead[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -87,6 +91,17 @@ const B2BLeadsPage: React.FC = () => {
   useEffect(() => {
     fetchLeads();
   }, [fetchLeads]);
+
+  // 通知链接直达：列表加载完成后自动打开对应询盘详情（只触发一次）。
+  useEffect(() => {
+    if (!routeLeadId || routeLeadOpened.current) return;
+    const target = leads.find((l) => l.id === routeLeadId);
+    if (target) {
+      setSelected(target);
+      actionForm.resetFields();
+      routeLeadOpened.current = true;
+    }
+  }, [routeLeadId, leads, actionForm]);
 
   const openDetail = (lead: Lead) => {
     setSelected(lead);
