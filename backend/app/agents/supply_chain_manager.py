@@ -45,7 +45,19 @@ PROMPT_TEMPLATE = (
     "Output schema: {output_schema}\n\n"
     "Focus on: supplier performance, inventory optimization, cost reduction, "
     "logistics efficiency, risk assessment, and actionable supply chain recommendations. "
-    "All recommendations must be data-driven and include confidence scores."
+    "All recommendations must be data-driven and include confidence scores.\n\n"
+    "ACTION ITEM RULES (mandatory — the reader is a business owner with no technical "
+    "background and must be able to act on each item without further analysis):\n"
+    "1. Each `action` must start with a concrete verb and carry specific numbers "
+    "(SKU, quantity, days, cost) taken from the Context. "
+    "Write \"Reorder 50 units of <SKU> from <supplier> within 7 days\", "
+    "never \"optimize inventory\".\n"
+    "2. When the Context lacks the data needed to quantify an action, say so explicitly "
+    "and make the action the data gap itself "
+    "(e.g. \"Record inventory snapshots for the 21 products currently missing one\").\n"
+    "3. Emit at most 5 action_items — pick the highest-leverage ones, not every idea.\n"
+    "4. Every number in `expected_impact` must trace back to a Context field; "
+    "if it cannot, leave `expected_impact` empty instead of guessing."
 )
 
 OUTPUT_SCHEMA = {
@@ -112,14 +124,25 @@ OUTPUT_SCHEMA = {
         },
         "action_items": {
             "type": "array",
+            "maxItems": 5,
             "items": {
                 "type": "object",
                 "properties": {
                     "priority": {"type": "string", "enum": ["high", "medium", "low"]},
-                    "action": {"type": "string"},
-                    "expected_impact": {"type": "string"},
-                    "timeline": {"type": "string"},
+                    "action": {
+                        "type": "string",
+                        "description": (
+                            "Concrete executable action with numbers from Context, "
+                            "e.g. 'Reorder 50 units of SKU-X from supplier Y within 7 days'"
+                        ),
+                    },
+                    "expected_impact": {
+                        "type": "string",
+                        "description": "Only if traceable to a Context field; else empty",
+                    },
+                    "timeline": {"type": "string", "description": "e.g. '7 days'"},
                 },
+                "required": ["priority", "action"],
             },
         },
         "confidence_score": {"type": "number", "minimum": 0, "maximum": 1},
