@@ -48,7 +48,19 @@ PROMPT_TEMPLATE = (
     "response drafting, churn risk identification, customer feedback analysis, "
     "and actionable customer experience recommendations. "
     "All responses must be professional, empathetic, and brand-appropriate. "
-    "Never promise refunds, discounts, or policy exceptions without approval."
+    "Never promise refunds, discounts, or policy exceptions without approval.\n\n"
+    "ACTION ITEM RULES (mandatory — the reader is a business owner with no technical "
+    "background and must be able to act on each item without further analysis):\n"
+    "1. Each `action` must start with a concrete verb and carry specific numbers "
+    "(ticket id, customer count, days, satisfaction score) taken from the Context. "
+    "Write \"Reply to the 3 tickets older than 48h and log the outcome\", "
+    "never \"improve customer satisfaction\".\n"
+    "2. When the Context lacks the data needed to quantify an action, say so explicitly "
+    "and make the action the data gap itself "
+    "(e.g. \"Record customer contacts — the system currently shows 0 records\").\n"
+    "3. Emit at most 5 action_items — pick the highest-leverage ones, not every idea.\n"
+    "4. Every number in `expected_impact` must trace back to a Context field; "
+    "if it cannot, leave `expected_impact` empty instead of guessing."
 )
 
 OUTPUT_SCHEMA = {
@@ -101,11 +113,18 @@ OUTPUT_SCHEMA = {
         },
         "action_items": {
             "type": "array",
+            "maxItems": 5,
             "items": {
                 "type": "object",
                 "properties": {
                     "priority": {"type": "string", "enum": ["high", "medium", "low"]},
-                    "action": {"type": "string"},
+                    "action": {
+                        "type": "string",
+                        "description": (
+                            "Concrete executable action with numbers from Context, "
+                            "e.g. 'Reply to the 3 tickets older than 48h and log the outcome'"
+                        ),
+                    },
                     "expected_impact": {"type": "string"},
                     "timeline": {"type": "string"},
                     "owner": {"type": "string"},

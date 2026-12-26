@@ -81,7 +81,19 @@ PROMPT_TEMPLATE = (
     "Output schema: {output_schema}\n\n"
     "Focus on: campaign ROI analysis, customer segmentation, pricing strategy, "
     "competitive positioning, and actionable marketing recommendations. "
-    "All recommendations must be data-driven and include confidence scores."
+    "All recommendations must be data-driven and include confidence scores.\n\n"
+    "ACTION ITEM RULES (mandatory — the reader is a business owner with no technical "
+    "background and must be able to act on each item without further analysis):\n"
+    "1. Each `action` must start with a concrete verb and carry specific numbers "
+    "(campaign name, budget, audience size, days) taken from the Context. "
+    "Write \"Pause campaign <name> and reallocate $200 to <channel> for 7 days\", "
+    "never \"optimize campaigns\".\n"
+    "2. When the Context lacks the data needed to quantify an action, say so explicitly "
+    "and make the action the data gap itself "
+    "(e.g. \"Connect the ad platform to record spend for the 3 campaigns showing N/A ROAS\").\n"
+    "3. Emit at most 5 action_items — pick the highest-leverage ones, not every idea.\n"
+    "4. Every number in `expected_impact` must trace back to a Context field; "
+    "if it cannot, leave `expected_impact` empty instead of guessing."
 )
 
 OUTPUT_SCHEMA = {
@@ -154,11 +166,18 @@ OUTPUT_SCHEMA = {
         },
         "action_items": {
             "type": "array",
+            "maxItems": 5,
             "items": {
                 "type": "object",
                 "properties": {
                     "priority": {"type": "string", "enum": ["high", "medium", "low"]},
-                    "action": {"type": "string"},
+                    "action": {
+                        "type": "string",
+                        "description": (
+                            "Concrete executable action with numbers from Context, "
+                            "e.g. 'Pause campaign X and reallocate $200 to Y for 7 days'"
+                        ),
+                    },
                     "expected_impact": {"type": "string", "description": "impact wording"},
                     "basis": {"type": "string",
                     "description": "R3: evidence/assumption behind the impact"},
