@@ -171,6 +171,21 @@ async def daily_customer_manager(session: AsyncSession) -> dict[str, Any]:
 
 
 @register_scheduled_task(
+    "b2b_lead_notify_pending",
+    interval_minutes=30,
+    description="补发历史未通知的 B2B 询盘（飞书兜底通道）",
+)
+async def b2b_lead_notify_pending(session: AsyncSession) -> dict[str, Any]:
+    """补发历史未通知的 B2B 线索。
+
+    生产实测 SMTP 与 ``b2b_lead_notify_emails`` 均未配置，询盘提交时通知被跳过
+    （``notify_status`` 为 None）。本任务周期扫描并把它们补发到飞书通道。
+    """
+    from app.services.b2b_lead_notification import retry_pending_lead_notifications
+    return await retry_pending_lead_notifications(session)
+
+
+@register_scheduled_task(
     "execute_pending_suggestions",
     interval_minutes=15,
     description="批量执行所有已审批待执行的建议（每15分钟）",
