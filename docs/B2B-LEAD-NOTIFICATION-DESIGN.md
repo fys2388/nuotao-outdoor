@@ -209,3 +209,64 @@ RETRY_RESULT = {'scanned': 2, 'sent': 2, 'failed': 0}
 若应用 API 也失败，诊断会打印飞书返回的具体 code/msg，
 届时需要 Owner 在飞书开放平台确认应用权限（`im:message:send_as_bot`）
 或提供一个新群的 webhook。
+
+---
+
+## 7. 通知链接 404 修复
+
+### 7.1 问题
+
+通知里的链接是 `_lead_detail_url(lead.id)`：
+
+```python
+def _lead_detail_url(lead_id: UUID) -> str:
+    base = (settings.console_base_url or "").rstrip("/")
+    return f"{base}/b2b/leads/{lead_id}"
+```
+
+但前端 `AppRoutes.tsx` 只有列表路由：
+
+```tsx
+<Route path="b2b/leads" element={<Protected><B2BLeadsPage /></Protected>} />
+<Route path="*" element={page(<NotFoundPage />)} />
+```
+
+**点击飞书通知里的链接会落到 404**。
+
+### 7.2 修复
+
+1. `AppRoutes.tsx` 新增详情路由：
+
+```tsx
+<Route path="b2b/leads/:id" element={<Protected><B2BLeadsPage /></Protected>} />
+```
+
+2. `B2BLeadsPage.tsx` 用 `useParams` 读取 `:id`，
+   列表加载完成后自动 `setSelected(target)` 展开该条询盘详情（只触发一次）：
+
+```tsx
+const { id: routeLeadId } = useParams<{ id: string }>();
+const routeLeadOpened = useRef(false);
+
+useEffect(() => {
+  if (!routeLeadId || routeLeadOpened.current) return;
+  const target = leads.find((l) => l.id === routeLeadId);
+  if (target) {
+    setSelected(target);
+    actionForm.resetFields();
+    routeLeadOpened.current = true;
+  }
+}, [routeLeadId, leads, actionForm]);
+```
+
+### 7.3 验证
+
+```
+npm run typecheck   →  无输出（通过）
+```
+
+### 7.4 说明
+
+当前 `b2b_leads` 仅 2 条，都在第一页（page_size=20），
+所以自动选中一定能命中。若将来线索增多、目标不在第一页，
+需要改为按 id 精确查询的 API。

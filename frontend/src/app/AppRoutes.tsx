@@ -186,6 +186,12 @@ export default function AppRoutes() {
           path="b2b/leads"
           element={<Protected><B2BLeadsPage /></Protected>}
         />
+        {/* 通知链接 /b2b/leads/:id 直达某条询盘；此前只有列表路由，
+            点开通知会落到 404。 */}
+        <Route
+          path="b2b/leads/:id"
+          element={<Protected><B2BLeadsPage /></Protected>}
+        />
         <Route
           path="b2b/showcase"
           element={<Protected><B2BShowcaseCurationPage /></Protected>}
