@@ -139,3 +139,102 @@ LLM 分析（Prompt → Gateway → 结构化输出 → ai_agent_runs）→ comm
 - 接入成本护栏：按 Agent 设月度预算，超限降级到低配模型。
 - 营销 Agent 的「活动数据」当前为空，需先打通广告平台数据源，否则 LLM 只能产出定性建议。
 - B2B 侧（代理商 / 报价 / 账期）尚无数据底座，待业务闭环后接入。
+
+---
+
+## 7. 生产验证结果（2026-12-26）
+
+### 7.1 提示词全部就绪
+
+```
+prompts_found = {
+  'AGENT_MARKETING_MANAGER':    ('v1', 'active'),
+  'AGENT_SUPPLY_CHAIN_MANAGER': ('v1', 'active'),
+  'AGENT_CUSTOMER_MANAGER':     ('v1', 'active'),
+}
+```
+
+（此前担心客户经理提示词名不匹配 —— `update_agent_prompts.py` 用的是旧名
+`AGENT_CUSTOMER_SERVICE_MANAGER`，而 `customer_manager.py` 用 `AGENT_CUSTOMER_MANAGER`。
+实测确认库中 `AGENT_CUSTOMER_MANAGER` 已存在，无需补 seed。）
+
+### 7.2 LLM 真实产出
+
+`ai_agent_runs` 新增记录（此前长期为 0）：
+
+```
+id=11 agent=supply_chain_manager status=completed
+  out_keys = [summary, action_items, risk_assessment, confidence_score, cost_optimization]
+
+id=12 agent=marketing_manager    status=completed
+  out_keys = [summary, action_items, data_sources, reconciliation, confidence_score]
+```
+
+### 7.3 调度器自动触发
+
+```
+08:20:56  间隔任务触发: daily_marketing_manager (每30分钟)
+08:21:21  === 营销经理每日分析完成: 耗时25.3s, 创建建议0条 ===
+```
+
+耗时从恒定的 `0.0s` 变为 `25.3s` —— LLM 调用确实发生。
+
+---
+
+## 8. 补齐客户经理调度注册
+
+### 8.1 发现
+
+`app/services/agent_scheduler.py` 只注册了 9 个任务，**没有 `daily_customer_manager`**：
+
+```
+daily_product_analyst      (30min)
+daily_marketing_manager    (30min)
+daily_supply_chain_manager (30min)
+execute_pending_suggestions(15min)
+feedback_learning          (60min)
+business_alerts            (360min)
+woocommerce_product_sync   (60min)
+approval_queue_alert       (30min)
+selection_ai_batch         (180min)
+```
+
+而 `run_customer_manager_daily` 早已存在于 `daily_agents.py`（且本次已接入 LLM）。
+结果是五个 AI 角色里**客户经理从未被自动触发** —— 只能在 API 手动调用时运行。
+
+### 8.2 修复
+
+```python
+@register_scheduled_task(
+    "daily_customer_manager",
+    interval_minutes=30,
+    description="客户经理分析：满意度、流失风险、回复草稿、投诉趋势（每30分钟）",
+)
+async def daily_customer_manager(session: AsyncSession) -> dict[str, Any]:
+    from app.tasks.daily_agents import run_customer_manager_daily
+    return await run_customer_manager_daily(session)
+```
+
+并在 `COLLABORATION_RULES` 补一条：
+
+```python
+"daily_customer_manager": {
+    "target": "feedback_learning",
+    "condition": "客户经理产出满意度/流失风险/投诉趋势分析后，触发反馈学习汇总",
+    "delay_seconds": 10,
+},
+```
+
+### 8.3 B2B 侧现状
+
+B2B 的数据模型完整（26 张表），AI 函数也已存在：
+
+| 函数 | 用途 |
+|---|---|
+| `b2b_agents.analyze_sales_pipeline` | 销售漏斗分析 |
+| `b2b_agents.recommend_quote` | 报价推荐 |
+| `b2b_agents.analyze_collections` | 应收分析 |
+
+但 B2B 表当前基本为空（无代理商、无 RFQ、无报价、无发票），
+因此 AI 无从分析。**B2B 智能化的前置条件是业务数据进入系统**，
+而非代码缺口。

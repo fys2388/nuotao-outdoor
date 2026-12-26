@@ -75,6 +75,11 @@ COLLABORATION_RULES: dict[str, dict[str, Any]] = {
         "condition": "营销经理生成活动优化建议后，自动触发反馈学习汇总效果",
         "delay_seconds": 10,
     },
+    "daily_customer_manager": {
+        "target": "feedback_learning",
+        "condition": "客户经理产出满意度/流失风险/投诉趋势分析后，触发反馈学习汇总",
+        "delay_seconds": 10,
+    },
 }
 
 
@@ -147,6 +152,22 @@ async def daily_supply_chain_manager(session: AsyncSession) -> dict[str, Any]:
     """每日供应链经理任务。"""
     from app.tasks.daily_agents import run_supply_chain_daily
     return await run_supply_chain_daily(session)
+
+
+@register_scheduled_task(
+    "daily_customer_manager",
+    interval_minutes=30,
+    description="客户经理分析：满意度、流失风险、回复草稿、投诉趋势（每30分钟）",
+)
+async def daily_customer_manager(session: AsyncSession) -> dict[str, Any]:
+    """每日客户经理任务。
+
+    ``run_customer_manager_daily`` 早已存在于 ``daily_agents`` 并接入了 LLM 分析，
+    但从未注册到调度器 —— 五个 AI 角色里客户经理因此长期不运行。
+    这里补齐注册，与产品/营销/供应链保持同一节奏。
+    """
+    from app.tasks.daily_agents import run_customer_manager_daily
+    return await run_customer_manager_daily(session)
 
 
 @register_scheduled_task(
