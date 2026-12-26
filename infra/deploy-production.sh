@@ -183,6 +183,24 @@ else
 fi
 
 echo "=== 3. Running database migrations ==="
+# ★ 飞书通知凭据。这些 secret 一直存在于仓库，却从未传入生产：
+#   审批卡片、审批队列告警、B2B 询盘通知因此全部不可用
+#   （webhook 机器人已被禁用，自建应用 API 又拿不到 app_id/secret）。
+if [ -n "${FEISHU_APP_ID:-}" ] && [ -n "${FEISHU_APP_SECRET:-}" ]; then
+  for kv in \
+    "FEISHU_APP_ID=${FEISHU_APP_ID}" \
+    "FEISHU_APP_SECRET=${FEISHU_APP_SECRET}" \
+    "FEISHU_CHAT_ID=${FEISHU_CHAT_ID:-}" \
+    "FEISHU_CALLBACK_BASE_URL=${FEISHU_CALLBACK_BASE_URL:-}"; do
+    k="${kv%%=*}"
+    sed -i "/^${k}=/d" "$ENV_FILE"
+    _ensure_trailing_newline "$ENV_FILE"
+    echo "${kv}" >> "$ENV_FILE"
+  done
+  echo "[feishu] app credentials injected (chat_id=$([ -n "${FEISHU_CHAT_ID:-}" ] && echo yes || echo no))"
+else
+  echo "[feishu] FEISHU_APP_ID/SECRET not in secrets (approval cards + lead notify unavailable)"
+fi
 # DATABASE_URL 必须以环境变量方式传给 alembic（pydantic 环境变量优先于 .env 文件）。
 # 服务器 backend/.env 的 DATABASE_URL 可能为空/损坏（password authentication failed 根因）。
 # 恢复优先级：① 根目录 .env ② backend/.env ③ 最近备份 ④ 后端运行进程环境。

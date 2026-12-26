@@ -130,3 +130,82 @@ RETRY_RESULT = {'scanned': 2, 'sent': N, 'failed': M}
   并在部署脚本中传入（当前 deploy.yml 未传任何 FEISHU_* 变量）
 - 询盘被通知后，下一步是人工转化：lead → 代理商 → RFQ → 报价 → 订单
 - B2B 的 AI 分析任务待业务数据积累后再注册到调度器
+
+---
+
+## 6. 生产验证：webhook 已被禁用，改用自建应用 API
+
+### 6.1 第一次部署结果
+
+```
+feishu_webhook_configured = True
+registered_tasks = 11 | b2b_lead_notify_pending = True
+RETRY_RESULT = {'scanned': 2, 'sent': 0, 'failed': 2}
+   lead LD-20261117-6B43B6 notify_status=failed attempts=2
+     err=http 200: {"code":19007,"data":{},"msg":"Bot Not Enabled"}
+   lead LD-20261117-3ECF02 notify_status=failed attempts=2
+     err=http 200: {"code":19007,"data":{},"msg":"Bot Not Enabled"}
+```
+
+代码链路已通（确实发起了请求），但飞书返回 **`code=19007 Bot Not Enabled`** ——
+群机器人被禁用。
+
+### 6.2 改用自建应用 API
+
+`b2b_lead_notification` 新增：
+
+```python
+def _send_text_via_app_api(text: str) -> dict[str, Any]:
+    """用飞书自建应用 API 发送文本消息。
+    需要 FEISHU_APP_ID / FEISHU_APP_SECRET / FEISHU_CHAT_ID。"""
+
+async def _notify_via_feishu(lead) -> dict[str, Any]:
+    # 1. 自建应用 API（优先）
+    # 2. webhook（降级）
+```
+
+### 6.3 凭据传递补齐
+
+这些 secret **一直存在于仓库，却从未传入生产**：
+
+| Secret | 用途 | 之前 |
+|---|---|---|
+| `FEISHU_APP_ID` | 应用 ID | ❌ 未传 |
+| `FEISHU_APP_SECRET` | 应用密钥 | ❌ 未传 |
+| `FEISHU_CHAT_ID` | 目标群 | ❌ 未传 |
+| `FEISHU_CALLBACK_BASE_URL` | 卡片回调 | ❌ 未传 |
+
+本 PR 补齐：
+
+1. `deploy.yml` 的 `env:` 段新增 4 个 FEISHU 变量
+2. `deploy.yml` 的 SSH `envs:` 列表新增 4 项
+3. `deploy-production.sh` 在 migrations 之前注入到 `.env`：
+
+```bash
+if [ -n "${FEISHU_APP_ID:-}" ] && [ -n "${FEISHU_APP_SECRET:-}" ]; then
+  for kv in "FEISHU_APP_ID=..." "FEISHU_APP_SECRET=..." "FEISHU_CHAT_ID=..." "FEISHU_CALLBACK_BASE_URL=..."; do
+    k="${kv%%=*}"; sed -i "/^${k}=/d" "$ENV_FILE"; _ensure_trailing_newline "$ENV_FILE"; echo "${kv}" >> "$ENV_FILE"
+  done
+  echo "[feishu] app credentials injected"
+fi
+```
+
+### 6.4 预期
+
+部署后诊断应输出：
+
+```
+feishu_app_id_set = True
+feishu_app_secret_set = True
+feishu_chat_id_set = True
+RETRY_RESULT = {'scanned': 2, 'sent': 2, 'failed': 0}
+   lead LD-20261117-6B43B6 notify_status=sent attempts=3
+   lead LD-20261117-3ECF02 notify_status=sent attempts=3
+```
+
+### 6.5 风险
+
+`FEISHU_*` secret 的值未知（可能是旧的、可能失效）。
+若应用 API 也失败，诊断会打印飞书返回的具体 code/msg，
+届时需要 Owner 在飞书开放平台确认应用权限（`im:message:send_as_bot`）
+或提供一个新群的 webhook。

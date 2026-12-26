@@ -32,6 +32,13 @@ env:
   ALI1688_APP_KEY: ${{ secrets.ALI1688_APP_KEY }}
   ALI1688_APP_SECRET: ${{ secrets.ALI1688_APP_SECRET }}
   ALI1688_ACCESS_TOKEN: ${{ secrets.ALI1688_ACCESS_TOKEN }}
+  # ★ 飞书通知。此前这些 secret 存在于仓库，却从未传入生产：
+  #   结果是审批卡片、审批队列告警、B2B 询盘通知全部不可用
+  #   （webhook 机器人已被禁用，自建应用 API 拿不到 app_id/secret）。
+  FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+  FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+  FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+  FEISHU_CALLBACK_BASE_URL: ${{ secrets.FEISHU_CALLBACK_BASE_URL }}
 
 jobs:
   ci-gate:
@@ -763,6 +770,7 @@ jobs:
             OPENAI_API_KEY,OPENAI_BASE_URL,VOLCENGINE_API_KEY,
             DASHSCOPE_API_KEY,DASHSCOPE_WORKSPACE_ID,SENSENOVA_API_KEY,
             ALI1688_APP_KEY,ALI1688_APP_SECRET,ALI1688_ACCESS_TOKEN,
+            FEISHU_APP_ID,FEISHU_APP_SECRET,FEISHU_CHAT_ID,FEISHU_CALLBACK_BASE_URL,
             LLM_PROVIDER
           script: |
             set -e
