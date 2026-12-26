@@ -51,19 +51,64 @@ def _feishu_webhook_url() -> str:
         return ""
 
 
-async def _notify_via_feishu(lead) -> dict[str, Any]:
-    """通过飞书群机器人推送新询盘提醒。
+def _send_text_via_app_api(text: str) -> dict[str, Any]:
+    """用飞书自建应用 API 发送文本消息。
 
-    与邮件通道互补：邮件依赖 SMTP + 收件人配置（当前生产均未配置），
-    飞书 webhook 只需一个 URL 即可工作。
+    生产实测群机器人 webhook 返回 ``code=19007 Bot Not Enabled``（机器人被禁用），
+    因此优先走自建应用：需要 ``FEISHU_APP_ID`` / ``FEISHU_APP_SECRET`` /
+    ``FEISHU_CHAT_ID`` 三项环境变量。
+    """
+    import json
+    import os
+
+    app_id = (os.getenv("FEISHU_APP_ID") or "").strip()
+    app_secret = (os.getenv("FEISHU_APP_SECRET") or "").strip()
+    chat_id = (os.getenv("FEISHU_CHAT_ID") or "").strip()
+    if not (app_id and app_secret and chat_id):
+        return {"channel": "feishu_app", "success": False, "error": "app_credentials_missing"}
+    try:
+        import requests
+
+        token_data = requests.post(
+            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+            json={"app_id": app_id, "app_secret": app_secret},
+            timeout=10,
+        ).json()
+        token = token_data.get("tenant_access_token")
+        if not token:
+            return {
+                "channel": "feishu_app",
+                "success": False,
+                "error": f"token: {str(token_data)[:120]}",
+            }
+        data = requests.post(
+            "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+            json={
+                "receive_id": chat_id,
+                "msg_type": "text",
+                "content": json.dumps({"text": text}, ensure_ascii=False),
+            },
+            timeout=15,
+        ).json()
+        if data.get("code") == 0:
+            return {"channel": "feishu_app", "success": True}
+        return {"channel": "feishu_app", "success": False, "error": str(data.get("msg"))[:150]}
+    except Exception as exc:  # 通知失败绝不能影响线索落库
+        return {"channel": "feishu_app", "success": False, "error": str(exc)[:150]}
+
+
+async def _notify_via_feishu(lead) -> dict[str, Any]:
+    """推送新询盘提醒到飞书。
+
+    优先自建应用 API（群机器人 webhook 在生产实测已失效），失败再降级 webhook。
 
     消息里**不包含联系人姓名/邮箱/电话**，只给参考号、公司、国家、业务类型
     与受保护的控制台链接 —— 与邮件通道的脱敏口径一致。
     """
-    url = _feishu_webhook_url()
-    if not url:
-        return {"channel": "feishu", "success": False, "error": "no_webhook_configured"}
-
     text = (
         f"【B2B 新询盘】{lead.reference_number}\n"
         f"公司: {lead.company_name}\n"
@@ -71,6 +116,14 @@ async def _notify_via_feishu(lead) -> dict[str, Any]:
         f"业务类型: {lead.business_type}\n"
         f"请在控制台查看并处理: {_lead_detail_url(lead.id)}"
     )
+
+    app_result = _send_text_via_app_api(text)
+    if app_result.get("success"):
+        return app_result
+
+    url = _feishu_webhook_url()
+    if not url:
+        return {**app_result, "error": f"{app_result.get('error')}; no_webhook_configured"}
     try:
         import requests
 
@@ -82,14 +135,20 @@ async def _notify_via_feishu(lead) -> dict[str, Any]:
         if resp.status_code == 200:
             data = resp.json()
             if data.get("code") == 0 or data.get("StatusCode") == 0:
-                return {"channel": "feishu", "success": True}
+                return {"channel": "feishu_webhook", "success": True}
         return {
-            "channel": "feishu",
+            "channel": "feishu_webhook",
             "success": False,
             "error": f"http {resp.status_code}: {resp.text[:120]}",
+            "app_error": app_result.get("error"),
         }
     except Exception as exc:  # 通知失败绝不能影响线索落库
-        return {"channel": "feishu", "success": False, "error": str(exc)[:200]}
+        return {
+            "channel": "feishu_webhook",
+            "success": False,
+            "error": str(exc)[:200],
+            "app_error": app_result.get("error"),
+        }
 
 # M2.5.5 security: the Subject line interpolates visitor-submitted fields
 # (company_name). SMTP headers must never contain CR/LF or NUL/Tab (header
