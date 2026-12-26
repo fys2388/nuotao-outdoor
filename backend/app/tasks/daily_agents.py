@@ -27,6 +27,7 @@ from app.core.workspace import DEFAULT_WORKSPACE_ID
 from app.models.customer import CustomerProfile
 from app.models.marketing import Campaign
 from app.services import agent_suggestion_service as _suggestion_svc
+from app.tasks.agent_llm_bridge import run_agent_llm_analysis
 from app.services.report_truthfulness import (
     CampaignMetric,
     SegmentMetric,
@@ -340,6 +341,16 @@ async def run_marketing_manager_daily(session: AsyncSession) -> dict[str, Any]:
 
     await session.commit()
 
+    # LLM 增强：规则分支给出兜底建议后，再让 Agent 用模型产出结构化分析
+    # 并写 ai_agent_runs 审计。失败不阻断主流程（规则分支已产出建议）。
+    llm_result = await run_agent_llm_analysis(
+        session,
+        agent_id="marketing_manager",
+        workspace_id=DEFAULT_WORKSPACE_ID,
+        context=marketing_stats,
+    )
+    await session.commit()
+
     duration = (datetime.now(UTC) - started_at).total_seconds()
     logger.info(
         "=== 营销经理每日分析完成: 耗时%.1fs, 创建建议%d条 ===",
@@ -351,6 +362,7 @@ async def run_marketing_manager_daily(session: AsyncSession) -> dict[str, Any]:
         "duration_seconds": round(duration, 1),
         "suggestions_created": len(suggestions_created),
         "suggestion_ids": suggestions_created,
+        "llm": llm_result,
         "truthfulness": {
             "passed": True,
             "rules_version": check.rules_version,
@@ -427,6 +439,15 @@ async def run_supply_chain_daily(session: AsyncSession) -> dict[str, Any]:
 
     await session.commit()
 
+    # LLM 增强：同营销经理，规则兜底后由模型产出结构化分析并落审计
+    llm_result = await run_agent_llm_analysis(
+        session,
+        agent_id="supply_chain_manager",
+        workspace_id=DEFAULT_WORKSPACE_ID,
+        context=supply_stats,
+    )
+    await session.commit()
+
     duration = (datetime.now(UTC) - started_at).total_seconds()
     logger.info(
         "=== 供应链经理每日分析完成: 耗时%.1fs, 创建建议%d条 ===",
@@ -438,6 +459,7 @@ async def run_supply_chain_daily(session: AsyncSession) -> dict[str, Any]:
         "duration_seconds": round(duration, 1),
         "suggestions_created": len(suggestions_created),
         "suggestion_ids": suggestions_created,
+        "llm": llm_result,
     }
 
 
@@ -546,6 +568,15 @@ async def run_customer_manager_daily(session: AsyncSession) -> dict[str, Any]:
 
     await session.commit()
 
+    # LLM 增强：同营销经理，规则兜底后由模型产出结构化分析并落审计
+    llm_result = await run_agent_llm_analysis(
+        session,
+        agent_id="customer_manager",
+        workspace_id=DEFAULT_WORKSPACE_ID,
+        context=customer_stats,
+    )
+    await session.commit()
+
     duration = (datetime.now(UTC) - started_at).total_seconds()
     logger.info(
         "=== 客户经理每日分析完成: 耗时%.1fs, 创建建议%d条 ===",
@@ -557,6 +588,7 @@ async def run_customer_manager_daily(session: AsyncSession) -> dict[str, Any]:
         "duration_seconds": round(duration, 1),
         "suggestions_created": len(suggestions_created),
         "suggestion_ids": suggestions_created,
+        "llm": llm_result,
         "customer_stats_summary": {
             "total_customers": customer_stats.get("total_customers", 0),
             "low_rating_count": len(customer_stats.get("low_rating_reviews", [])),
