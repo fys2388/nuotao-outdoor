@@ -55,6 +55,40 @@ def _load_callable(spec: str):
     return getattr(mod, fn_name)
 
 
+# 数据补全类动作：只读取/记录数据，不改变业务状态
+_DATA_GAP_KEYWORDS = (
+    "record",
+    "obtain",
+    "collect",
+    "gather",
+    "capture",
+    "snapshot",
+    "audit",
+    "verify",
+    "log ",
+    "request ",
+    "review ",
+    "investigate",
+)
+
+
+def _classify_risk(action: str) -> str:
+    """按动作语义分级风险。
+
+    数据补全类（record / obtain / audit / request ...）不改业务状态，标 ``low``；
+    其余（下单、改价、联系客户）标 ``medium``，一律走人工审批。
+
+    ``create_suggestion`` 的 ``auto_approve`` 门禁只放行 ``low``，
+    中高风险在 ``auto_approve_suggestion`` 内被拦下（AGENTS.md §3.3）。
+    我们始终传 ``auto_approve=False``，所以这里的分级只影响
+    **审批队列里的排序与优先级**，不会让任何建议自动执行。
+    """
+    lower = action.lower()
+    if any(keyword in lower for keyword in _DATA_GAP_KEYWORDS):
+        return "low"
+    return "medium"
+
+
 async def persist_llm_action_items(
     session: AsyncSession,
     *,
@@ -146,7 +180,7 @@ async def persist_llm_action_items(
                     execution_action="manual_review",
                     expected_impact=(str(item.get("expected_impact") or "")[:500] or None),
                     priority=priority,
-                    risk_level="medium",
+                    risk_level=_classify_risk(action),
                     workspace_id=workspace_id,
                     source="agent_llm",
                     auto_approve=False,
