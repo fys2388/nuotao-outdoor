@@ -164,12 +164,44 @@ class TikTokAdapter(MarketDataAdapter):
         "outdoor_storage": 500_000_000,
         "hydration": 450_000_000,
         "hiking_accessories": 600_000_000,
+        # 实际数据库在用的规划品类（b2b_showcase_service._CATEGORY_EN 里有）
+        "camping_furniture": 650_000_000,
+        "camping_shelter": 550_000_000,
         # General outdoor
         "hiking": 500_000_000,
         "camping": 800_000_000,
         "cycling": 300_000_000,
         "fishing": 200_000_000,
         "skiing": 150_000_000,
+    }
+
+    # 实际数据库品类 → 规划品类 key。
+    #
+    # 生产实测 ``b2b_showcase_service._CATEGORY_EN`` 里混着三种写法：
+    #   中文（露营装备 / 收纳袋/收纳包）
+    #   WooCommerce 英文（Lighting &amp; Power / Sleeping Gear &amp; Mattress）
+    #   规划代码（camping_furniture / camping_shelter）
+    # 直接 ``lower().split()[0]`` 会把 "Lighting &amp; Power" 变成 "lighting"，
+    # 永远匹配不上字典 → adapter 返回 no data。
+    _CATEGORY_ALIASES: dict[str, str] = {
+        "露营装备": "camping",
+        "收纳袋/收纳包": "outdoor_storage",
+        "Lighting &amp; Power": "camping_lighting",
+        "Lighting & Power": "camping_lighting",
+        "Camping": "camping",
+        "Sleeping Gear &amp; Mattress": "camping_shelter",
+        "Sleeping Gear & Mattress": "camping_shelter",
+        "Camping Chairs": "camping_furniture",
+        "Camping Tables": "camping_furniture",
+        "Backpacks &amp; Hiking Gear": "hiking_accessories",
+        "Backpacks & Hiking Gear": "hiking_accessories",
+        "Sports Bottles": "hydration",
+        "Storage &amp; Organizers": "outdoor_storage",
+        "Storage & Organizers": "outdoor_storage",
+        "Ice Crampons": "skiing",
+        "Winter Gear &amp; Snow Traction": "skiing",
+        "Winter Gear & Snow Traction": "skiing",
+        "Outdoor Accessories": "hiking_accessories",
     }
 
     async def collect(
@@ -180,7 +212,10 @@ class TikTokAdapter(MarketDataAdapter):
         target_market: str = "US",
     ) -> dict[str, Any]:
         """Return TikTok hashtag views for the product's category."""
-        cat_key = (category or "").lower().split()[0] if category else ""
+        raw = (category or "").strip()
+        # 先查别名（中文 / WooCommerce 英文 / 混合大小写），再退回原有逻辑
+        alias = self._CATEGORY_ALIASES.get(raw)
+        cat_key = alias or (raw.lower().split()[0] if raw else "")
         views = self._CATEGORY_HASHTAGS.get(cat_key)
 
         return {
