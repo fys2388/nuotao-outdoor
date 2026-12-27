@@ -89,6 +89,39 @@ def _classify_risk(action: str) -> str:
     return "medium"
 
 
+# 每个 agent 每天最多产出的建议数。
+#
+# 生产实测：scheduler 每 30 分钟运行一次，每次产出 2–5 条 action，而 dedup_key
+# 基于 action 文本哈希 —— 文本不同就拦不住，一天累积 100+ 条。146 条待审建议
+# 对 Owner 来说已经无法有效处理。限制到 20 条/天，让队列保持可读。
+DAILY_LIMIT = 20
+
+
+async def _count_today_suggestions(
+    session: AsyncSession,
+    agent_id: str,
+    workspace_id: UUID,
+) -> int:
+    """统计今天该 agent 已创建的建议数（UTC 当天）。"""
+    from datetime import UTC, datetime
+
+    from sqlalchemy import func, select
+
+    from app.models.agent_suggestion import AgentSuggestion
+
+    today_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    stmt = (
+        select(func.count())
+        .select_from(AgentSuggestion)
+        .where(
+            AgentSuggestion.workspace_id == workspace_id,
+            AgentSuggestion.agent_id == agent_id,
+            AgentSuggestion.created_at >= today_start,
+        )
+    )
+    return int((await session.execute(stmt)).scalar() or 0)
+
+
 async def persist_llm_action_items(
     session: AsyncSession,
     *,
@@ -118,6 +151,20 @@ async def persist_llm_action_items(
     items = output.get("action_items")
     if not isinstance(items, list) or not items:
         return 0
+
+    # ★ 每日上限：dedup_key 基于 action 文本哈希，LLM 每次换措辞就绕过去了。
+    #   生产实测 146 条待审建议，Owner 无法有效处理。限制到 DAILY_LIMIT 条/天。
+    today_count = await _count_today_suggestions(session, agent_id, workspace_id)
+    remaining = max(0, DAILY_LIMIT - today_count)
+    if remaining == 0:
+        logger.info(
+            "建议已达每日上限 agent=%s today=%d limit=%d，跳过",
+            agent_id,
+            today_count,
+            DAILY_LIMIT,
+        )
+        return 0
+    items = items[: min(max_items, remaining)]
 
     import hashlib
 
