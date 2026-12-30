@@ -1,0 +1,8 @@
+asset_id,current_status,previous_status,status_source,owner_decision_required,owner_decision,owner_review_date,required_action,note
+IMG1,EXISTING_PASS,EXISTING_PASS (unchanged),ChatGPT R1 verdict / R2 continuation,否 (最终批准待 Owner),OWNER_FINAL_APPROVAL_PENDING,,Owner 最终批准（若 Owner 批准即可发布；该资产非 AI 生成）,既有素材；不涉及 AI 标记与批次问题
+IMG2-R2,HOLD_BATCH_IDENTITY,CONDITIONAL_ACCEPT (R1 前),ChatGPT R1 verdict,是,OWNER_REVIEW_PENDING,,解除 HOLD：需供应商书面确认头带无 DUKA 或实际发货批次实物照片/自有实拍,无批次记录、无发货照片、无供应商确认（suppliers 表为空、shipment_records 表为空）
+IMG3,EXISTING_PASS,EXISTING_PASS (unchanged),ChatGPT R1 verdict,否 (最终批准待 Owner),OWNER_FINAL_APPROVAL_PENDING,,Owner 最终批准,既有素材
+IMG4-R2c,REJECTED_PRODUCT_MISMATCH,REJECTED (unchanged),ChatGPT R1 verdict,否,,,永久拒绝（产品不符）,不进入 EU 评估
+IMG4-R3,QUARANTINED_SCOPE_DEVIATION,CONDITIONAL_ACCEPT (R1 前),ChatGPT R1 verdict,是,OWNER_REVIEW_PENDING,,Owner 决策 d03 输入授权 + 长期替代路径（推荐 A 自有实物拍摄）,SCOPE_DEVIATION：d03 上传第三方 AI 做 i2i；结构证据 PARTIAL；构图 20% 宽/3% 面积未达 1/3 目标
+IMG6,HOLD,HOLD (unchanged),ChatGPT R1 verdict,是,OWNER_REVIEW_PENDING,,等待 CE 和制造商资料,三次检查不一致
+IMG7,QUARANTINED,QUARANTINED (unchanged),ChatGPT R1 verdict,是,OWNER_REVIEW_PENDING,,隔离：头带仅 1 条、连接关系不明确、DUKE 盖印未确认,—

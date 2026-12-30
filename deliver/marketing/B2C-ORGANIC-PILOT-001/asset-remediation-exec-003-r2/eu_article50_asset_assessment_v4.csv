@@ -1,0 +1,8 @@
+asset_id,is_ai_synthesized,article50_2_provider_obligation,marking_capability_and_detectability,article50_4_deepfake_assessment,consumer_visible_disclosure_required,disclosure_placement,dsm_visibility_status,provider_capability_requested,eu_publish_gate_status,change_from_v3,note
+IMG2-R2,"YES (AI-generated product image)","PROVIDER_OBLIGATION（provider identity not yet proven；Agnes AI 法律主体未披露）","UNVERIFIED（PNG 无 AI 元数据字段≠无标记；服务商标记能力未取得）","POSSIBLE（可能被当作实拍产品图）",REQUIRED,publish_time_overlay_bottom,REQUIRED,UNVERIFIED,HOLD (provenance/disclosure unresolved; batch identity HOLD_BATCH_IDENTITY),status: HOLD_BATCH_IDENTITY (from R1 verdict),与 v3 相比：资产状态由 CONDITIONAL_ACCEPT 降为 HOLD_BATCH_IDENTITY；其余评估结论不变
+IMG4-R3,"YES (AI-generated lifestyle scene, reference-constrained i2i)","PROVIDER_OBLIGATION（provider identity not yet proven）","UNVERIFIED（同上）","POSSIBLE（逼真佩戴场景可能被当作实拍）",REQUIRED,publish_time_overlay_bottom,REQUIRED,UNVERIFIED,HOLD (QUARANTINED_SCOPE_DEVIATION; 不发布),status: QUARANTINED_SCOPE_DEVIATION (from R1 verdict),与 v3 相比：资产状态由 CONDITIONAL_ACCEPT 降为 QUARANTINED_SCOPE_DEVIATION；另叠加结构证据 PARTIAL、构图未达 1/3、d03 授权越权
+IMG4-R2c,"YES (AI-generated lifestyle scene)",N/A (rejected asset),N/A,N/A,N/A,N/A,N/A,UNVERIFIED,REJECTED_PRODUCT_MISMATCH (not for EU market),unchanged,产品不符，永久拒绝
+IMG1,NO (existing asset),N/A,N/A,N/A,N/A,N/A,N/A,N/A,EXISTING_PASS (待 Owner 最终批准),新增行（v3 未列）,既有素材，非本轮 AI 生成
+IMG3,NO (existing asset),N/A,N/A,N/A,N/A,N/A,N/A,N/A,EXISTING_PASS (待 Owner 最终批准),新增行（v3 未列）,既有素材，非本轮 AI 生成
+IMG6,NO (hold),N/A,N/A,N/A,N/A,N/A,N/A,N/A,HOLD (等待 CE 和制造商资料),新增行（v3 未列）,三次检查不一致，未发布
+IMG7,NO (quarantined),N/A,N/A,N/A,N/A,N/A,N/A,N/A,QUARANTINED,新增行（v3 未列）,头带仅 1 条、连接关系不明确、DUKE 盖印未确认

@@ -1,0 +1,9 @@
+manifest verification — EXEC-003-R2
+command: sha256sum -c evidence_manifest.sha256
+executed_at_utc: 2026-12-30T23:46:32Z
+verified_files: 12
+PASS: 12
+MISMATCH: 0
+MISSING: 0
+exit_code: 0
+note: 清单覆盖 R2 目录全部文件（含 evidence/ 两份只读诊断日志），不含 evidence_manifest.sha256 与 manifest_verification.txt 自身。
