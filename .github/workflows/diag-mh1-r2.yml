@@ -1,0 +1,64 @@
+name: Diag MH1 R2 Readonly Evidence
+
+on:
+  workflow_dispatch:
+
+env:
+  SERVER_HOST: ${{ secrets.SERVER_HOST }}
+  SERVER_USER: ${{ secrets.SERVER_USER }}
+  SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+jobs:
+  diag:
+    name: Read-only MH1 product / batch evidence probe
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect read-only evidence via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.SERVER_HOST }}
+          username: ${{ env.SERVER_USER }}
+          key: ${{ env.SSH_PRIVATE_KEY }}
+          port: 22
+          script_stop: false
+          script: |
+            set -u
+            echo "=== [r2] now (UTC) ==="
+            date -u
+            PGBIN=$(command -v psql || echo /usr/bin/psql)
+            if [ ! -x "$PGBIN" ]; then
+              echo "(psql not found)"
+              exit 0
+            fi
+            DBURL=$(grep '^DATABASE_URL=' /opt/nuotao-ai-os/backend/.env 2>/dev/null | head -1 | cut -d'=' -f2-)
+            DBUSER=$(printf '%s' "$DBURL" | sed -E 's#^[a-z+]*://([^:]+):.*#\1#')
+            DBPASS=$(printf '%s' "$DBURL" | sed -E 's#^[a-z+]*://[^:]+:([^@]+)@.*#\1#')
+            export PGPASSWORD="$DBPASS"
+            Q() { "$PGBIN" -h localhost -U "$DBUSER" -d nuotao -t -A -F'|' -c "$1" 2>&1 | head -40; }
+            echo "=== [r2] batch / shipment / supplier related tables ==="
+            Q "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND (table_name ILIKE '%batch%' OR table_name ILIKE '%lot%' OR table_name ILIKE '%ship%' OR table_name ILIKE '%supplier%' OR table_name ILIKE '%receipt%') ORDER BY 1"
+            echo "=== [r2] products columns ==="
+            Q "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='products' ORDER BY ordinal_position"
+            echo "=== [r2] products matching MH1 / offer 964465929482 ==="
+            Q "SELECT id, sku, left(name,60), source, status, source_offer_id, evidence_grade, data_source, mastered_at, mastered_by, mastered_trace_id FROM products WHERE sku ILIKE '%964465929482%' OR name ILIKE '%MH1%' OR source_offer_id='964465929482' LIMIT 10"
+            echo "=== [r2] matching products: json key lists ==="
+            Q "SELECT 'meta_keys='||coalesce((SELECT string_agg(k,',') FROM jsonb_object_keys(meta::jsonb) k),'(none)') FROM products WHERE sku ILIKE '%964465929482%' OR name ILIKE '%MH1%' OR source_offer_id='964465929482' LIMIT 3"
+            Q "SELECT 'attr_keys='||coalesce((SELECT string_agg(k,',') FROM jsonb_object_keys(attributes::jsonb) k),'(none)') FROM products WHERE sku ILIKE '%964465929482%' OR name ILIKE '%MH1%' OR source_offer_id='964465929482' LIMIT 3"
+            echo "=== [r2] matching products: meta values (truncated) ==="
+            Q "SELECT left(meta::text,600) FROM products WHERE sku ILIKE '%964465929482%' OR name ILIKE '%MH1%' OR source_offer_id='964465929482' LIMIT 2"
+            echo "=== [r2] matching products: attributes values (truncated) ==="
+            Q "SELECT left(attributes::text,600) FROM products WHERE sku ILIKE '%964465929482%' OR name ILIKE '%MH1%' OR source_offer_id='964465929482' LIMIT 2"
+            echo "=== [r2] goods_receipts count ==="
+            Q "SELECT count(*) FROM goods_receipts"
+            echo "=== [r2] goods_receipt_items columns ==="
+            Q "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='goods_receipt_items' ORDER BY ordinal_position"
+            echo "=== [r2] goods_receipt_items rows for MH1 sku ==="
+            Q "SELECT gri.id, gri.sku, gri.quantity_received, gri.location, gr.receipt_number, gr.status, gr.received_at, gr.note FROM goods_receipt_items gri JOIN goods_receipts gr ON gr.id=gri.goods_receipt_id WHERE gri.sku ILIKE '%964465929482%' ORDER BY gr.received_at DESC LIMIT 10"
+            echo "=== [r2] goods_receipt_items total rows ==="
+            Q "SELECT count(*) FROM goods_receipt_items"
+            echo "=== [r2] inventory_movements for MH1 product ==="
+            Q "SELECT count(*) FROM inventory_movements im JOIN products p ON p.id=im.product_id WHERE p.sku ILIKE '%964465929482%'"
+            echo "=== [r2] inventory_snapshots columns ==="
+            Q "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='inventory_snapshots' ORDER BY ordinal_position"
+            echo "=== [r2] done ==="
+            unset PGPASSWORD
