@@ -1,0 +1,9 @@
+change_id,source_field,current_text,proposed_text,occurrences,production_write_status,note
+D01,WooCommerce Product Name,"Nuotao MH1 Rechargeable LED Headlamp – 8+2 Modes, Gesture Control, Type-C Fast Charging (Single or Dual Set with Charging Dock)","Nuotao MH1 Rechargeable LED Headlamp – 8+2 Modes, Gesture Control, USB Type-C Charging (Single or Dual Set with Charging Dock)",1（渲染到 H1/面包屑/评论空态标题/Sticky ATC/Cart/Checkout/Analytics 共 7 处）,NOT_WRITTEN,改一处同步七处动态表面
+D02,正文 H3（Product Description）,"Type-C Fast Charging — Reversible and Convenient","USB Type-C Charging — Reversible and Convenient",1,NOT_WRITTEN,正文唯一一处 Fast Charging
+D03,Rank Math Meta Description,"Rechargeable headlamp with 8+2 light modes, gesture control, Type-C fast charging, IPX4 waterproof. Single lamp or Dual Set with charging dock for camping.","Rechargeable headlamp with 8+2 light modes, gesture control, USB Type-C charging, IPX4 waterproof. Single lamp or Dual Set with charging dock for camping.",1（渲染到 meta/og/twitter/JSON-LD 共 4 处）,NOT_WRITTEN,改源字段渲染四处
+D04,SEO Title,"Rechargeable Headlamp - Best 8+2 Mode Nuotao MH1, Type-C","(保持原文)",0,NOT_WRITTEN,不含 Fast Charging
+D05,Short Description,"<p>8+2 Modes · Gesture Control · USB-C</p>","(保持原文)",0,NOT_WRITTEN,已用 USB-C
+D06,图片 Alt Text,"部分 alt 含 Type-C（不含 Fast Charging）；05 号图 alt 含 79.5g, 1050mAh","(保持原文)",0,NOT_WRITTEN,不含 Fast Charging；1050mAh 走声明核验
+D07,历史订单快照 / 历史评论正文 / 历史分析事件,"含 Fast Charging 的历史记录","(禁止修改)",—,NOT_WRITTEN,FORBIDDEN_TO_EDIT
+D08,全页 Fast Charging 残留,15 处,0 处,—,NOT_WRITTEN,改后需重新抓取 HTML 复核
