@@ -1,0 +1,16 @@
+surface_id,rendered_surface,source_field,source_owner,update_via,current_contains_fast_charging,action,note
+S01,H1 / 商品标题,products.name（WooCommerce product name）,WooCommerce 商品,UPDATE_PRODUCT_NAME,YES,改商品名一处同步,动态渲染
+S02,面包屑（Breadcrumb）,products.name,WooCommerce,UPDATE_PRODUCT_NAME,YES,随 S01 同步,动态渲染
+S03,评论空态标题 / RSS 标题,products.name,WooCommerce,UPDATE_PRODUCT_NAME,YES,随 S01 同步,动态渲染
+S04,Sticky Add to Cart 标题,products.name,WooCommerce,UPDATE_PRODUCT_NAME,YES,随 S01 同步,动态渲染
+S05,Cart / Checkout item name,products.name,WooCommerce,UPDATE_PRODUCT_NAME,YES,随 S01 同步,动态渲染
+S06,Analytics item_name（GA4 view_item 等）,products.name,WooCommerce,UPDATE_PRODUCT_NAME,YES,随 S01 同步,新事件生效
+S07,正文 H3,products.description（正文 HTML）,WooCommerce,UPDATE_DESCRIPTION,YES,替换为 USB Type-C Charging — Reversible and Convenient,正文唯一一处
+S08,meta description,Rank Math 页面 description 字段,Rank Math,UPDATE_RANKMATH_DESC,YES,改源字段,一处渲染多处
+S09,og:description,Rank Math 页面 description 字段,Rank Math,UPDATE_RANKMATH_DESC,YES,随 S08 同步,派生
+S10,twitter:description,Rank Math 页面 description 字段,Rank Math,UPDATE_RANKMATH_DESC,YES,随 S08 同步,派生
+S11,JSON-LD Product.description,Rank Math 页面 description 字段,Rank Math,UPDATE_RANKMATH_DESC,YES,随 S08 同步,勿手改 JSON-LD
+S12,Short Description,WooCommerce short_description,WooCommerce,NO_CHANGE,NO（已用 USB-C）,无需改,非 Fast Charging
+S13,SEO Title（title / og:title / twitter:title）,Rank Math title,WooCommerce/SEO,NO_CHANGE,NO,无需改,不含 Fast Charging
+S14,商品图 Alt Text,商品图片 alt 字段,WooCommerce,NO_CHANGE,NO,无需改,不含 Fast Charging
+S15,历史订单快照 / 历史评论正文 / 历史分析事件,历史数据,DB,FORBIDDEN,可能含,禁止修改,历史记录不得篡改
