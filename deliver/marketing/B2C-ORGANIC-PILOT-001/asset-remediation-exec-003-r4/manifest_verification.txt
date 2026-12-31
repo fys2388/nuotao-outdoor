@@ -1,0 +1,9 @@
+manifest verification — EXEC-003-R4
+command: sha256sum -c evidence_manifest.sha256
+executed_at_utc: 2026-12-31T05:19:06Z
+verified_files: 15
+PASS: 15
+MISMATCH: 0
+MISSING: 0
+exit_code: 0
+note: 清单覆盖 R4 目录全部文件（15 项：13 份报告/表格 + evidence/ 1 份脱敏快照 + real_product_photo_originals/README.md 占位说明），不含 evidence_manifest.sha256 与 manifest_verification.txt 自身。

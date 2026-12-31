@@ -1,0 +1,11 @@
+source_id,archive_path,source_type,source_description,usage_in_report,verification_level
+SRC-01,evidence/pdp_2864_snapshot_redacted.html,R4 脱敏 PDP 快照,由 R1 PDP HTML 脱敏生成（替换 pk_live_*/client_key 值），保留正文分析内容,remediation_execution_report.md §4；pdp_source_field_final_map.csv,pdp_before_after_final_diff.csv,REDACTED_SNAPSHOT
+SRC-02,../asset-remediation-exec-003-r1/evidence/pdp/pdp_2864.html,R1 原始 PDP 快照（不在 R4 归档）,R1 归档原件（未纳入 R4 目录）,用于生成脱敏版,R1_ARCHIVED_ORIGINAL
+SRC-03,../asset-remediation-exec-003-r1/evidence/pdp/store_api_2864.json,R1 Store API JSON,商品 2864 的 Store API 响应（名称/描述/价格）,pdp_source_field_final_map.csv 字段来源核对,ARCHIVED_SNAPSHOT_R1
+SRC-04,../asset-remediation-exec-003-r3/（16 项交付物）,上一轮交付,R3 全部交付物,remediation_execution_report.md；本轮修订基础,DSH_PRODUCED_PRIOR_ROUND
+SRC-05,https://wiki.agnes-ai.cn/zh-Hans/docs/terms-of-service,外部服务商条款,Agnes AI 条款,agnes_historical_data_use_investigation.md §3,EXTERNAL_UNTRUSTED_PAGE
+SRC-06,https://wiki.agnes-ai.cn/zh-Hans/docs/privacy-policy,外部服务商隐私政策,Agnes AI 隐私政策（第 5 节 AI 数据使用、第 10 节数据保留）,agnes_historical_data_use_investigation.md §3,EXTERNAL_UNTRUSTED_PAGE
+SRC-07,https://wiki.agnes-ai.cn/zh-Hans/docs/agnes-image-25-flash,外部模型文档,Agnes Image 2.5 Flash 文档,agnes_historical_data_use_investigation.md §2,EXTERNAL_UNTRUSTED_PAGE
+SRC-08,（本地工具）gitleaks 扫描报告,C4 安全审计工具,gitleaks dir（R3 目录=no leaks）、gitleaks git（全历史 213 findings）、gitleaks git 旧 commit（5 findings）,gitleaks_history_audit_report.md,TOOL_GENERATED
+SRC-09,（GitHub API）commits/e730caa6,GitHub 对象库查询,验证旧 commit 仍可访问（files=18）,gitleaks_history_audit_report.md §4.2,READ_ONLY_API
+SRC-10,deliver/marketing/B2C-ORGANIC-PILOT-001/asset-remediation-exec-003-r4/*.md/*.csv,本轮报告,本目录 16 项交付物,本轮交付物,DSH_PRODUCED

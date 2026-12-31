@@ -1,0 +1,9 @@
+capture_id,shot_type,required_for,status,captured_date,original_file,exif_retained,owner_approved,note
+RC-01,灯体完整正面（full front）,产品主图候选,NOT_CAPTURED,,,N/A,否,无实物样品；禁止用供应商图/AI 图/d03 替代
+RC-02,灯体三分之四角度（three-quarter）,产品主图候选,NOT_CAPTURED,,,N/A,否,无实物样品
+RC-03,灯体侧面及厚度（side & thickness）,结构证据,NOT_CAPTURED,,,N/A,否,无实物样品
+RC-04,头带正面与背面（strap front & back）,结构证据,NOT_CAPTURED,,,N/A,否,无实物样品
+RC-05,头带与灯体连接扣具特写（buckle）,结构证据,NOT_CAPTURED,,,N/A,否,无实物样品
+RC-06,DUKA 实体印记特写（如实际存在）,品牌证据,NOT_CAPTURED,,,N/A,否,无实物样品；如实物不存在则不补拍
+RC-07,真人佩戴（worn on head）,生活方式图,NOT_CAPTURED,,,N/A,否,需肖像使用授权
+RC-08,USB Type-C 接口特写（USB Type-C port）,接口证据,NOT_CAPTURED,,,N/A,否,无实物样品
