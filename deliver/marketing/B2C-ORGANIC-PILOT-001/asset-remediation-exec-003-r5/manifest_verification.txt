@@ -1,0 +1,12 @@
+manifest verification — EXEC-003-R5
+command: sha256sum -c evidence_manifest.sha256
+executed_at_utc: 2026-12-31T08:12:03Z
+actual_files: 15
+manifest_entries: 13
+excluded: evidence_manifest.sha256, manifest_verification.txt
+PASS: 13
+MISMATCH: 0
+MISSING: 0
+empty_dir_has_readme: N/A (R5 has no empty dir)
+evidence_dir_files: 0 (no evidence/ subdir in R5)
+note: R5 交付 15 项 = 13 份报告/表格 + evidence_manifest.sha256 + manifest_verification.txt。清单覆盖全部 13 个内容文件，不含清单自身与验证记录。无空目录。evidence/ 子目录不存在（R5 全部为文本交付，无二进制快照）。

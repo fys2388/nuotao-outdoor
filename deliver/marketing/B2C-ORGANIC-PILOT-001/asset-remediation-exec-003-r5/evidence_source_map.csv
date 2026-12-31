@@ -1,0 +1,11 @@
+source_id,path,source_type,source_description,usage_in_report,verification_level
+SRC-01,../../asset-remediation-exec-003-r4/*,R4 交付,R4 全部交付物,本轮修订基础（R5 continuation）,DSH_PRODUCED_PRIOR_ROUND
+SRC-02,../asset-remediation-exec-003-r3/*,R3 交付,R3 全部交付物,历史清理与 EU 评估延续,DSH_PRODUCED_PRIOR_ROUND
+SRC-03,C:/temp/mh1work/gl_history_raw.json,gitleaks 扫描原始报告,全历史扫描 213 findings（不提交）,triage CSV 来源,TOOL_GENERATED
+SRC-04,（本地工具）gitleaks git / gitleaks dir,安全审计工具,git 全历史与目录扫描,gitleaks_213_findings_triage.csv 与 credential_exposure_matrix.csv,TOOL_GENERATED
+SRC-05,（GitHub API）repos/fys2388/nuotao-outdoor,远程仓库元数据,private/visibility/fork/forks_count,github_commit_visibility_report.md,READ_ONLY_API
+SRC-06,https://raw.githubusercontent.com/fys2388/nuotao-outdoor/e730caa6/.../pdp_2864_snapshot_r1.html,匿名 raw 文件,旧 commit 快照匿名可读性验证,github_commit_visibility_report.md §2,ANONYMOUS_HTTP
+SRC-07,（git）e730caa6:deliver/.../pdp_2864_snapshot_r1.html,旧 commit 内容,快照敏感信息正则扫描,github_commit_visibility_report.md §5,GIT_OBJECT
+SRC-08,https://nuotaooutdoor.com/wp-json/wc/store/products/2864,公开 Store API,2864 当前字段（name/slug/description）,pdp_final_source_field_diff.csv,READ_ONLY_HTTP
+SRC-09,（本地工具）git ls-remote / git cat-file / merge-base,本地 git,远程 refs 与对象可达性,github_commit_visibility_report.md §3,GIT_COMMAND
+SRC-10,（本地工具）backend/.env 指纹比对,本地环境,与历史凭证的 SHA-256 前 12 位比对,security_triage_report.md §4（不含值）,HASH_COMPARISON
