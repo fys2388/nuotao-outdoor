@@ -1,0 +1,11 @@
+source_id,archive_path,source_type,source_description,usage_in_report,verification_level
+SRC-01,evidence/diag_mh1_r2_run52856235555.log,生产库只读诊断日志,diag-mh1-r2.yml run 52856235555（GitHub Actions SSH 只读 psql）;含 products 列清单、MH1 两条记录、相关表清单（goods_receipts 等不存在）,img2_batch_identity_report_v2.md §2/§3；批次无记录结论,READ_ONLY_DB_SELECT
+SRC-02,evidence/diag_mh1_r2_probe2_run52861805229.log,生产库只读诊断日志,diag-mh1-r2.yml 补充查询 run 52861805229;含 intake description/provenance/source_snapshot、meta 键、inventory_snapshots MH1 行（99/0/99/0）、suppliers=0、shipment_records=0、无 batch 列,pdp_copy_change_matrix.csv（商品名/USB charging 事实）；img2_batch_identity_report_v2.md §4,READ_ONLY_DB_SELECT
+SRC-03,../asset-remediation-exec-003-r1/evidence/pdp/pdp_2864.html,R1 PDP HTML 快照,线上 PDP 快照（308703 字节）；Fast Charging 15 处、位置与来源分析,pdp_copy_change_matrix.csv；pdp_claim_substantiation_matrix.csv,ARCHIVED_SNAPSHOT_R1
+SRC-04,../asset-remediation-exec-003-r1/evidence/pdp/store_api_2864.json,R1 Store API JSON,商品 2864 的 Store API 响应（名称/描述/价格）,pdp_copy_change_matrix.csv 字段来源核对,ARCHIVED_SNAPSHOT_R1
+SRC-05,../asset-remediation-exec-003-r1/release-gate/asset_rights_register.csv,R1 权利登记表,IMG1–IMG7 commercial_use_authorization = NOT FOUND,owner_decision_report.md §3；R2-A 授权结论,ARCHIVED_R1
+SRC-06,../asset-remediation-exec-003-r1/asset-claim-evidence-001/unresolved_owner_decisions.md,R1 未决事项,DUKA 授权边界、DUKE 盖印、IMG4 帐篷 MSR 标识、Fast Charging 无独立证据、IMG5 去留,owner_decision_report.md §2/§5,ARCHIVED_R1
+SRC-07,https://wiki.agnes-ai.cn/zh-Hans/docs/terms-of-service,外部服务商条款,Agnes AI 条款（第 23 条仅「公司：Agnes AI」；水印 2 次、元数据 2 次、C2PA 0 次）,ai_provider_responsibility_report.md §1/§3,EXTERNAL_UNTRUSTED_PAGE
+SRC-08,https://wiki.agnes-ai.cn/zh-Hans/docs/privacy-policy,外部服务商隐私政策,Agnes AI 隐私政策（生效 [2026年4月1日]，更新 2026-07-09）,ai_provider_responsibility_report.md §1/§7,EXTERNAL_UNTRUSTED_PAGE
+SRC-09,https://wiki.agnes-ai.cn/zh-Hans/docs/agnes-image-25-flash,外部模型文档,Agnes Image 2.5 Flash 文档（模型名 agnes-image-2.5-flash；端点 api.agnes-ai.cn/v1/images/generations）,ai_provider_responsibility_report.md §2,EXTERNAL_UNTRUSTED_PAGE
+SRC-10,deliver/marketing/B2C-ORGANIC-PILOT-001/asset-remediation-exec-003-r2/*.md,本轮报告,本目录 8 份报告/表格（owner_decision_report、img4 路径比较、批次报告、责任报告、PDP 矩阵、EU v4 等）,owner_decision_report.md；本轮交付物,DSH_PRODUCED
