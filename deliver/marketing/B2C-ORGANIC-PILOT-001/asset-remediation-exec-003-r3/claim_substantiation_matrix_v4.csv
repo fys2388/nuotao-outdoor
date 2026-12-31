@@ -1,0 +1,11 @@
+claim_id,claim_text,where_used,evidence_level,evidence_status,evidence_gap,decision,notes
+C01,8+2 Lighting Modes,商品名/描述/规格表/图片 alt/SEO,SUPPLIER_SPECIFIED,UNVERIFIED_RECORD,无独立实测证据；Product Master 历史审批记录未找到,保持 SUPPLIER_SPECIFIED,不得升级为 INDEPENDENTLY_TESTED
+C02,Dual Control（gesture + physical button）,描述/规格表/图片 alt,SUPPLIER_SPECIFIED,UNVERIFIED_RECORD,无独立实测；Product Master 记录缺失,保持 SUPPLIER_SPECIFIED,同上
+C03,45° Adjustable,描述/规格表,SUPPLIER_SPECIFIED,UNVERIFIED_RECORD,无独立实测；Product Master 记录缺失,保持 SUPPLIER_SPECIFIED,同上
+C04,1050mAh battery,描述规格表（HEADLAMP BATTERY 1050mAh/Li-ion）；图片 alt（05 号图 alt 含 1050mAh）,SUPPLIER_SPECIFIED,UNVERIFIED_RECORD,无独立实测；Product Master 记录缺失,保持 SUPPLIER_SPECIFIED,不与 6600mAh 混用
+C05,USB Type-C Charging,商品名（拟改）/正文 H3（拟改）/Rank Math description（拟改）/规格表（USB Type-C, reversible）,SUPPLIER_SPECIFIED,UNVERIFIED_RECORD,拟替换原 Type-C Fast Charging；仍为供应商规格表述,保持 SUPPLIER_SPECIFIED；文案改为 USB Type-C Charging,不宣称 fast charging
+C06,IPX4 waterproof,描述正文（With IPX4 water resistance）+ 规格表（Waterproof IPX4）；meta/og/twitter/JSON-LD 共 4 处,SUPPLIER_SPECIFIED,UNVERIFIED_RECORD,无独立实测；Product Master 记录缺失,保持 SUPPLIER_SPECIFIED,不得擅自修改
+C07,Up to 10 m beam distance,描述规格表（Beam distance Up to 10 m）,SUPPLIER_SPECIFIED,UNVERIFIED_RECORD,无独立实测；Product Master 记录缺失,保持 SUPPLIER_SPECIFIED,同上
+C08,~79.5 g lamp body weight,描述（Lamp body weighs only about 79.5 g）+ 规格表 + 图片 alt（约 6 处）,SUPPLIER_SPECIFIED,UNVERIFIED_RECORD,无独立实测；Product Master 记录缺失,保持 SUPPLIER_SPECIFIED,同上
+C09,Dual-slot Charging Dock（charges both lamps at once）,描述正文（3 处）+ 规格表,SUPPLIER_SPECIFIED,UNVERIFIED_RECORD,无独立实测；Product Master 记录缺失,保持 SUPPLIER_SPECIFIED,同上
+C10,6600mAh（底座/充电仓声明）,仓库/快照中未发现该声明出现,NOT_A_DECLARED_PRODUCT_CLAIM,NOT_FOUND,该数值未在快照/仓库中出现；非当前声明,不列入声明矩阵（仅记录差异）,说明：R2 报告「10 项」含此项；R3 摘要列 9 项，数量差异因 C10 非产品声明所致；此项不构成产品声明
